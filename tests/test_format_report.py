@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -796,6 +798,129 @@ class TestFormatReportCLI(unittest.TestCase):
                 rc = format_report.main(["anonymize", "--text", str(raw_txt)])
             self.assertEqual(rc, 0)
             self.assertIn("[PUBLIC_IP_01]", buf.getvalue())
+
+
+class TestLiveBugRegressions(unittest.TestCase):
+    def test_idle_vpn_services_do_not_trigger_active_vpn_alert(self) -> None:
+        report = _sample_report(vpn_detected=False)
+        report["system_and_filters"]["vpn_and_tunnel"]["running_vpn_or_qos_services"] = [
+            "CloudflareWARP (Cloudflare One Client)",
+            "SEVPNCLIENT (SoftEther VPN Client)",
+        ]
+        md = format_report.render_markdown(report)
+        self.assertNotIn("**Active VPN/Tunnel Detected:**", md)
+        self.assertIn("- **Active VPN / Tunnel Detected:** False", md)
+        self.assertIn(
+            "- **Running VPN / QoS Services:** CloudflareWARP (Cloudflare One Client), SEVPNCLIENT (SoftEther VPN Client)",
+            md,
+        )
+
+    def test_ndis_filters_none_vs_third_party_rendering(self) -> None:
+        clean_report = _sample_report()
+        clean_report["system_and_filters"]["ndis_third_party_filters"] = []
+        md_clean = format_report.render_markdown(clean_report)
+        self.assertNotIn("**Third-Party NDIS Filters Active", md_clean)
+        self.assertIn("- **Third-Party NDIS Filters:** None", md_clean)
+
+        dirty_report = _sample_report()
+        dirty_report["system_and_filters"]["ndis_third_party_filters"] = [
+            "cfos_ndis (cFosSpeed Driver)",
+            "npcap (Npcap Packet Driver)",
+        ]
+        md_dirty = format_report.render_markdown(dirty_report)
+        self.assertIn("**Third-Party NDIS Filters Active (2):** cfos_ndis (cFosSpeed Driver), npcap (Npcap Packet Driver).", md_dirty)
+        self.assertIn("- **Third-Party NDIS Filters:** cfos_ndis (cFosSpeed Driver), npcap (Npcap Packet Driver)", md_dirty)
+
+    def test_windows_ndis_and_vpn_filtering_logic(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only PowerShell behavior check")
+
+        ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps_exe:
+            self.skipTest("PowerShell not available")
+
+        script_path = SCRIPTS_DIR / "audit_windows.ps1"
+        ps_harness = f"""
+$ErrorActionPreference = 'Stop'
+$src = Get-Content -LiteralPath '{script_path}' -Raw
+$marker = '# ============================================================================' + "`n" + '# Main Execution'
+$idx = $src.IndexOf($marker)
+if ($idx -lt 0) {{ $idx = $src.IndexOf('# Main Execution') }}
+if ($idx -lt 0) {{ throw 'Main Execution marker not found' }}
+$defs = $src.Substring(0, $idx)
+$defs = [regex]::Replace($defs, '(?ms)^\\[CmdletBinding\\(\\)\\]\\s*param\\(.*?^\\)\\s*', '')
+. ([ScriptBlock]::Create($defs))
+
+function Get-WinEvent {{ return @() }}
+function Get-NetAdapterBinding {{
+    return @(
+        [pscustomobject]@{{ Enabled = $true; ComponentID = 'ms_l2bridge'; DisplayName = 'Bridge Driver' }},
+        [pscustomobject]@{{ Enabled = $true; ComponentID = 'ms_l1vhlwf'; DisplayName = 'Nested Network Virtualization' }},
+        [pscustomobject]@{{ Enabled = $true; ComponentID = 'vms_pp'; DisplayName = 'Hyper-V Extensible Virtual Switch' }},
+        [pscustomobject]@{{ Enabled = $true; ComponentID = 'cfos_ndis'; DisplayName = 'cFosSpeed Filter' }}
+    )
+}}
+function Get-Service {{
+    return @(
+        [pscustomobject]@{{ Name = 'CloudflareWARP'; DisplayName = 'Cloudflare One Client'; Status = 'Running' }},
+        [pscustomobject]@{{ Name = 'SEVPNCLIENT'; DisplayName = 'SoftEther VPN Client'; Status = 'Running' }}
+    )
+}}
+
+# Case 1: Direct Wi-Fi egress, idle VPN services, no routed VPN adapter
+function Get-NetAdapter {{
+    return @([pscustomobject]@{{ Name = 'Wi-Fi'; InterfaceDescription = 'Test WiFi 6 NIC'; ifIndex = 10; Status = 'Up' }})
+}}
+function Get-NetRoute {{
+    return @([pscustomobject]@{{ InterfaceIndex = 10; DestinationPrefix = '0.0.0.0/0'; NextHop = '192.168.1.1' }})
+}}
+function Get-NetIPAddress {{
+    return @([pscustomobject]@{{ InterfaceIndex = 10; IPAddress = '192.168.1.10' }})
+}}
+$resIdle = Get-SystemAndFiltersAudit -InterfaceName 'Wi-Fi' -EgressInterfaceName 'Wi-Fi' -EgressInterfaceType 'wifi'
+
+# Case 2: Active WireGuard tunnel routing default traffic
+function Get-NetAdapter {{
+    return @(
+        [pscustomobject]@{{ Name = 'Wi-Fi'; InterfaceDescription = 'Test WiFi 6 NIC'; ifIndex = 10; Status = 'Up' }},
+        [pscustomobject]@{{ Name = 'wg0'; InterfaceDescription = 'WireGuard Tunnel'; ifIndex = 22; Status = 'Up' }}
+    )
+}}
+function Get-NetRoute {{
+    return @(
+        [pscustomobject]@{{ InterfaceIndex = 10; DestinationPrefix = '0.0.0.0/0'; NextHop = '192.168.1.1' }},
+        [pscustomobject]@{{ InterfaceIndex = 22; DestinationPrefix = '0.0.0.0/0'; NextHop = '0.0.0.0' }}
+    )
+}}
+function Get-NetIPAddress {{
+    return @(
+        [pscustomobject]@{{ InterfaceIndex = 10; IPAddress = '192.168.1.10' }},
+        [pscustomobject]@{{ InterfaceIndex = 22; IPAddress = '10.66.66.2' }}
+    )
+}}
+$resActive = Get-SystemAndFiltersAudit -InterfaceName 'Wi-Fi' -EgressInterfaceName 'wg0' -EgressInterfaceType 'vpn_or_tunnel'
+
+[ordered]@{{
+    idle_ndis   = @($resIdle.ndis_third_party_filters)
+    idle_vpn    = $resIdle.vpn_and_tunnel.active_vpn_detected
+    idle_svcs   = @($resIdle.vpn_and_tunnel.running_vpn_or_qos_services)
+    active_vpn  = $resActive.vpn_and_tunnel.active_vpn_detected
+    active_if   = @($resActive.vpn_and_tunnel.active_interfaces)
+}} | ConvertTo-Json -Depth 5 -Compress
+"""
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"PowerShell harness failed:\n{proc.stderr}\n{proc.stdout}")
+        data = json.loads(proc.stdout.strip())
+        self.assertEqual(data["idle_ndis"], ["cfos_ndis (cFosSpeed Filter)"])
+        self.assertFalse(data["idle_vpn"])
+        self.assertEqual(len(data["idle_svcs"]), 2)
+        self.assertTrue(data["active_vpn"])
+        self.assertEqual(data["active_if"], ["wg0 (WireGuard Tunnel)"])
 
 
 if __name__ == "__main__":

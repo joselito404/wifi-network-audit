@@ -209,6 +209,12 @@ See [`examples/sample_before_after.md`](examples/sample_before_after.md) for a f
 
 ---
 
+## Changelog
+
+See [`CHANGELOG.md`](CHANGELOG.md) for the full release history, `v2.0.0` breaking changes, and upgrade notes.
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).

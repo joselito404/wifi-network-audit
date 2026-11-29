@@ -2013,13 +2013,18 @@ function Get-AdapterHardwareAudit {
 # ============================================================================
 
 function Get-SystemAndFiltersAudit {
-    param([string]$InterfaceName)
+    param(
+        [string]$InterfaceName,
+        [string]$EgressInterfaceName = '',
+        [string]$EgressInterfaceType = ''
+    )
 
     # 1. Third-party NDIS filters
     $ndisFilters = New-Object System.Collections.Generic.List[string]
     if ($InterfaceName) {
         try {
-            $msInboxRegex = '^(?i)(ms_tcpip|ms_tcpip6|ms_msclient|ms_server|ms_lltdio|ms_rspndr|ms_pacer|ms_ndiscap|ms_wfplwf|ms_wfplwf_lower|ms_wfplwf_upper|ms_ndisuio|ms_nwifi|ms_vwifi|ms_implat|ms_lldp|ms_pppoe|ms_netbios|ms_netbt|ms_rdma_ndk|ms_bridge|ms_switch|vms_pp|ms_rmcast|ms_tcpip_tunnel|ms_ndiswan|ms_wanarp|ms_wanarpv6)$'
+            # Microsoft inbox Windows and Hyper-V NDIS components use reserved ms_* and vms_* ComponentID prefixes
+            $msInboxRegex = '^(?i)(ms_|vms_)'
             $bindings = @(Get-NetAdapterBinding -Name $InterfaceName -IncludeHidden -ErrorAction SilentlyContinue)
             foreach ($b in $bindings) {
                 if (-not $b.Enabled) { continue }
@@ -2036,20 +2041,47 @@ function Get-SystemAndFiltersAudit {
         } catch { }
     }
 
-    # 2. VPN interfaces and VPN/QoS running services
+    # 2. Active VPN/tunnel interfaces (routing traffic) vs installed/idle VPN/QoS background services
     $activeVpnIfaces = New-Object System.Collections.Generic.List[string]
     $vpnIfacePattern = '(?i)(WARP|Cloudflare|WireGuard|OpenVPN|Wintun|TAP-Windows|Tailscale|ZeroTier|AnyConnect|NordLynx|Mullvad|ProtonVPN|SoftEther|SEVPN|PPP|VPN|Tunnel|Hamachi|Radmin|GlobalProtect|PANGP|Forti)'
     try {
+        $allRoutes = @(Get-NetRoute -ErrorAction SilentlyContinue)
+        $allIps = @(Get-NetIPAddress -ErrorAction SilentlyContinue)
         $upAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
         foreach ($a in $upAdapters) {
             if ($a.Name -match $vpnIfacePattern -or $a.InterfaceDescription -match $vpnIfacePattern) {
-                $activeVpnIfaces.Add("$($a.Name) ($($a.InterfaceDescription))")
+                $isEgress = (-not [string]::IsNullOrWhiteSpace($EgressInterfaceName) -and $a.Name -eq $EgressInterfaceName)
+                $ifaceRoutes = @($allRoutes | Where-Object { $_.InterfaceIndex -eq $a.ifIndex })
+                $hasDefaultOrSplitRoute = @($ifaceRoutes | Where-Object {
+                    $_.DestinationPrefix -in @('0.0.0.0/0', '0.0.0.0/1', '128.0.0.0/1', '::/0', '::/1', '8000::/1')
+                }).Count -gt 0
+                $hasRoutableIp = @($allIps | Where-Object {
+                    $_.InterfaceIndex -eq $a.ifIndex -and
+                    $_.IPAddress -notmatch '^(169\.254\.|127\.|fe80:|::1$)'
+                }).Count -gt 0
+                $hasNonLocalRoute = @($ifaceRoutes | Where-Object {
+                    $_.DestinationPrefix -notmatch '^(169\.254\.|224\.|255\.|127\.|fe80:|ff00:|::1/)' -and
+                    $_.DestinationPrefix -notmatch '/(32|128)$'
+                }).Count -gt 0
+
+                if ($isEgress -or $hasDefaultOrSplitRoute -or ($hasRoutableIp -and $hasNonLocalRoute)) {
+                    $label = "$($a.Name) ($($a.InterfaceDescription))"
+                    if (-not $activeVpnIfaces.Contains($label)) {
+                        $activeVpnIfaces.Add($label)
+                    }
+                }
             }
         }
     } catch { }
 
+    if ($EgressInterfaceType -eq 'vpn_or_tunnel' -and -not [string]::IsNullOrWhiteSpace($EgressInterfaceName)) {
+        $alreadyListed = @($activeVpnIfaces | Where-Object { $_ -like "$EgressInterfaceName*" }).Count -gt 0
+        if (-not $alreadyListed) {
+            $activeVpnIfaces.Add($EgressInterfaceName)
+        }
+    }
+
     $runningServices = New-Object System.Collections.Generic.List[string]
-    $vpnServiceActive = $false
     $vpnSvcPattern = '(?i)^(CloudflareWARP|SEVPNCLIENT|SEVPNSERVER|OpenVPNService.*|WireGuardTunnel.*|Tailscale|ZeroTierOneService|NordVPN.*|MullvadVPN|ProtonVPN.*|vpnagent|PanGPS|FortiClient.*|Hamachi.*)$'
     $qosSvcPattern = '(?i)^(cFos.*|GameFirst.*|Killer.*|SmartByte.*|Rivet.*|Dragon.*|AsusGameFirst.*|LANManager.*)$'
     $dispVpnPattern = '(?i)(Cloudflare WARP|SoftEther VPN|WireGuard|OpenVPN|Tailscale|ZeroTier|Mullvad|Proton VPN|NordVPN|AnyConnect|GlobalProtect)'
@@ -2061,7 +2093,6 @@ function Get-SystemAndFiltersAudit {
             $isQos = ($sv.Name -match $qosSvcPattern -or $sv.DisplayName -match $dispQosPattern)
             if ($isVpn -or $isQos) {
                 $runningServices.Add("$($sv.Name) ($($sv.DisplayName))")
-                if ($isVpn) { $vpnServiceActive = $true }
             }
         }
     } catch { }
@@ -2191,7 +2222,7 @@ function Get-SystemAndFiltersAudit {
     return [ordered]@{
         ndis_third_party_filters = @($ndisFilters.ToArray())
         vpn_and_tunnel           = [ordered]@{
-            active_vpn_detected         = [bool]($activeVpnIfaces.Count -gt 0 -or $vpnServiceActive)
+            active_vpn_detected         = [bool]($activeVpnIfaces.Count -gt 0 -or $EgressInterfaceType -eq 'vpn_or_tunnel')
             active_interfaces           = @($activeVpnIfaces.ToArray())
             running_vpn_or_qos_services = @($runningServices.ToArray())
         }
@@ -2614,7 +2645,8 @@ function Invoke-CloudflareDownload {
         [int64]$Bytes = 104857600,
         [int]$TargetDurationSec = 8,
         [int]$ConnectTimeoutSec = 8,
-        [int]$MaxTimeSec = 30
+        [int]$MaxTimeSec = 30,
+        [int]$StreamCount = 4
     )
 
     if ([string]::IsNullOrWhiteSpace($Url)) {
@@ -2624,10 +2656,158 @@ function Invoke-CloudflareDownload {
     $referer = 'https://speed.cloudflare.com/'
     $hardCapSec = [math]::Min($MaxTimeSec, [math]::Max(($TargetDurationSec + 10), 25))
     $maxIterations = 24
+    $streams = [math]::Max(1, [math]::Min(8, $StreamCount))
 
     # Primary engine: curl.exe
     $curlCmd = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
     if ($curlCmd) {
+        $curlExePath = if ($curlCmd.PSObject.Properties['Source']) { [string]$curlCmd.Source } else { '' }
+        $hasRealCurlExe = (-not [string]::IsNullOrWhiteSpace($curlExePath) -and (Test-Path -LiteralPath $curlExePath -PathType Leaf))
+
+        if ($hasRealCurlExe) {
+            # Multi-stream wall-clock bounded curl.exe engine saturates high-speed links and avoids
+            # single-stream Windows Schannel HTTP/1.1 stalls while capping cleanly on slow links.
+            $streamUrl = $Url
+            if ($streamUrl -match '^https://speed\.cloudflare\.com/__down\?bytes=\d+$') {
+                $streamUrl = 'https://speed.cloudflare.com/__down?bytes=25000000'
+            }
+            $safeUrl = $streamUrl -replace '"', '\"'
+            [int64]$totalBytes = 0
+            $lastError = $null
+            $fatalHttpError = $false
+            $totalSpawns = 0
+            $maxSpawns = $maxIterations * $streams
+            $activeWorkers = New-Object System.Collections.Generic.List[object]
+            $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
+
+            $startDlWorker = {
+                param([int]$remSec)
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $curlExePath
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.Arguments = "-sS -L -o NUL -A `"$ua`" -H `"Referer: $referer`" --connect-timeout $ConnectTimeoutSec --max-time $remSec --speed-time 4 --speed-limit 1024 -w `"`n%{http_code}|%{size_download}|%{time_total}|%{speed_download}`" `"$safeUrl`""
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                return [pscustomobject]@{
+                    Proc = $proc
+                    Out  = $proc.StandardOutput.ReadToEndAsync()
+                    Err  = $proc.StandardError.ReadToEndAsync()
+                }
+            }
+
+            $collectDlWorker = {
+                param($w)
+                $exitCode = 0
+                $stdoutText = ''
+                $stderrText = ''
+                try { $exitCode = [int]$w.Proc.ExitCode } catch { $exitCode = 28 }
+                try { $stdoutText = $w.Out.GetAwaiter().GetResult() } catch { }
+                try { $stderrText = $w.Err.GetAwaiter().GetResult() } catch { }
+
+                $outLines = @($stdoutText -split "`r?`n")
+                $statsLine4 = $outLines | Where-Object { $_ -match '^\s*\d{3}\|\d+\|[0-9.,]+\|[0-9.,]+\s*$' } | Select-Object -Last 1
+                $statsLine3 = $outLines | Where-Object { $_ -match '^\s*\d+\|[0-9.,]+\|[0-9.,]+\s*$' } | Select-Object -Last 1
+
+                $chunkBytes = [int64]0
+                $httpCode = 0
+                if ($statsLine4) {
+                    $parts = $statsLine4.Trim().Split('|')
+                    $httpCode = [int]$parts[0]
+                    [double]$pBytes = 0
+                    if ([double]::TryParse(($parts[1] -replace ',', '.'), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pBytes)) { $chunkBytes = [int64]$pBytes }
+                } elseif ($statsLine3) {
+                    $parts = $statsLine3.Trim().Split('|')
+                    [double]$pBytes = 0
+                    if ([double]::TryParse(($parts[0] -replace ',', '.'), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pBytes)) { $chunkBytes = [int64]$pBytes }
+                }
+
+                $errMsg = $null
+                $isFatal = $false
+                if ($httpCode -ge 400) {
+                    $errMsg = "HTTP $httpCode from download endpoint"
+                    $isFatal = $true
+                } elseif ($chunkBytes -le 0 -and $exitCode -ne 0) {
+                    $cleanErr = if ($stderrText) { ($stderrText -replace '\s+', ' ').Trim() } else { '' }
+                    $errMsg = if (-not [string]::IsNullOrWhiteSpace($cleanErr)) { $cleanErr } else { "curl.exe download failed (exit code $exitCode, HTTP $httpCode)" }
+                }
+
+                return [pscustomobject]@{
+                    Bytes   = if ($httpCode -lt 400 -and ($exitCode -eq 0 -or $exitCode -eq 28)) { $chunkBytes } else { [int64]0 }
+                    Error   = $errMsg
+                    IsFatal = $isFatal
+                }
+            }
+
+            try {
+                for ($i = 0; $i -lt $streams; $i++) {
+                    $activeWorkers.Add((& $startDlWorker $TargetDurationSec))
+                    $totalSpawns++
+                }
+
+                while ($overallSw.Elapsed.TotalSeconds -lt $TargetDurationSec -and $activeWorkers.Count -gt 0) {
+                    Start-Sleep -Milliseconds 50
+                    for ($i = $activeWorkers.Count - 1; $i -ge 0; $i--) {
+                        $w = $activeWorkers[$i]
+                        if ($w.Proc.HasExited) {
+                            $res = & $collectDlWorker $w
+                            try { $w.Proc.Dispose() } catch { }
+                            $activeWorkers.RemoveAt($i)
+
+                            if ($res.Bytes -gt 0) { $totalBytes += $res.Bytes }
+                            if ($res.Error) { $lastError = $res.Error }
+                            if ($res.IsFatal) { $fatalHttpError = $true }
+
+                            $elapsedNow = $overallSw.Elapsed.TotalSeconds
+                            if (-not $fatalHttpError -and $elapsedNow -lt ($TargetDurationSec - 0.3) -and $elapsedNow -lt $hardCapSec -and $totalSpawns -lt $maxSpawns) {
+                                $remSec = [int][math]::Max(2, [math]::Ceiling($TargetDurationSec - $elapsedNow))
+                                $activeWorkers.Add((& $startDlWorker $remSec))
+                                $totalSpawns++
+                            }
+                        }
+                    }
+                }
+
+                # Allow in-flight workers to exit cleanly at --max-time to emit -w stats, then kill stragglers
+                foreach ($w in $activeWorkers) {
+                    if (-not $w.Proc.HasExited) { $null = $w.Proc.WaitForExit(1500) }
+                    if (-not $w.Proc.HasExited) { try { $w.Proc.Kill() } catch { } }
+                    $res = & $collectDlWorker $w
+                    if ($res.Bytes -gt 0) { $totalBytes += $res.Bytes }
+                    if ($res.Error -and -not $lastError) { $lastError = $res.Error }
+                }
+            } catch {
+                $lastError = $_.Exception.Message
+            } finally {
+                foreach ($w in $activeWorkers) {
+                    try { if (-not $w.Proc.HasExited) { $w.Proc.Kill() } } catch { }
+                    try { $w.Proc.Dispose() } catch { }
+                }
+                $overallSw.Stop()
+            }
+
+            $wallSec = [math]::Max(0.05, $overallSw.Elapsed.TotalSeconds)
+            if ($totalBytes -gt 0) {
+                $mbps = [math]::Round((($totalBytes * 8.0) / $wallSec) / 1000000.0, 2)
+                return [ordered]@{
+                    tool            = 'curl.exe'
+                    bytes           = $totalBytes
+                    duration_sec    = [math]::Round($overallSw.Elapsed.TotalSeconds, 3)
+                    throughput_mbps = $mbps
+                    error           = $null
+                }
+            }
+            return [ordered]@{
+                tool            = 'curl.exe'
+                bytes           = 0
+                duration_sec    = [math]::Round($overallSw.Elapsed.TotalSeconds, 3)
+                throughput_mbps = $null
+                error           = if ($lastError) { $lastError } else { 'Download transferred 0 bytes' }
+            }
+        }
+
+        # Fallback path for mocked curl.exe functions (e.g. unit test harness without .Source)
         [int64]$totalBytes = 0
         [double]$activeTransferSec = 0.0
         $lastError = $null
@@ -2809,7 +2989,7 @@ function Invoke-CurlUploadChunk {
     $psi.RedirectStandardError = $true
 
     $safeUrl = $Url -replace '"', '\"'
-    $psi.Arguments = "-sS -L -o NUL -X POST -H `"Content-Type: application/octet-stream`" -H `"Expect:`" -A `"$UserAgent`" -H `"Referer: $Referer`" --connect-timeout $ConnectTimeoutSec --max-time $MaxTimeSec --speed-time 8 --speed-limit 1024 --data-binary @- -w `"`n%{http_code}|%{size_upload}|%{time_total}|%{speed_upload}`" `"$safeUrl`""
+    $psi.Arguments = "-sS -L -o NUL -X POST -H `"Content-Type: application/octet-stream`" -H `"Expect:`" -H `"Transfer-Encoding: chunked`" -A `"$UserAgent`" -H `"Referer: $Referer`" --connect-timeout $ConnectTimeoutSec --max-time $MaxTimeSec --speed-time 8 --speed-limit 1024 --data-binary @- -w `"`n%{http_code}|%{size_upload}|%{time_total}|%{speed_upload}`" `"$safeUrl`""
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -2858,21 +3038,175 @@ function Invoke-CurlUploadChunk {
 function Invoke-CloudflareUpload {
     param(
         [string]$Url = 'https://speed.cloudflare.com/__up',
-        [int]$Bytes = 16777216,
+        [int]$Bytes = 8388608,
         [int]$TargetDurationSec = 8,
         [int]$ConnectTimeoutSec = 8,
-        [int]$MaxTimeSec = 30
+        [int]$MaxTimeSec = 30,
+        [int]$StreamCount = 4
     )
 
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
     $referer = 'https://speed.cloudflare.com/'
     $hardCapSec = [math]::Min($MaxTimeSec, [math]::Max(($TargetDurationSec + 10), 25))
-    $chunkSizeBytes = $Bytes # 16 MB default in-memory payload per chunk
+    $chunkSizeBytes = $Bytes # 8 MB default shared in-memory payload per stream chunk
     $maxIterations = 40
+    $streams = [math]::Max(1, [math]::Min(8, $StreamCount))
 
     # Primary engine: curl.exe
     $curlCmd = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
     if ($curlCmd) {
+        $curlExePath = if ($curlCmd.PSObject.Properties['Source']) { [string]$curlCmd.Source } else { '' }
+        $hasRealCurlExe = (-not [string]::IsNullOrWhiteSpace($curlExePath) -and (Test-Path -LiteralPath $curlExePath -PathType Leaf))
+
+        if ($hasRealCurlExe) {
+            # Multi-stream chunked-POST curl.exe engine streams in-memory bytes immediately
+            # via WriteAsync (zero temp files) and saturates high-speed uplinks cleanly.
+            $payload = New-Object byte[] $chunkSizeBytes
+            $safeUrl = $Url -replace '"', '\"'
+            [int64]$totalBytes = 0
+            $lastError = $null
+            $fatalHttpError = $false
+            $totalSpawns = 0
+            $maxSpawns = $maxIterations * $streams
+            $activeWorkers = New-Object System.Collections.Generic.List[object]
+            $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
+
+            $startUlWorker = {
+                param([int]$remSec)
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $curlExePath
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardInput = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.Arguments = "-sS -L -o NUL -X POST -H `"Content-Type: application/octet-stream`" -H `"Expect:`" -H `"Transfer-Encoding: chunked`" -A `"$ua`" -H `"Referer: $referer`" --connect-timeout $ConnectTimeoutSec --max-time $remSec --speed-time 4 --speed-limit 1024 --data-binary @- -w `"`n%{http_code}|%{size_upload}|%{time_total}|%{speed_upload}`" `"$safeUrl`""
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $writeTask = $proc.StandardInput.BaseStream.WriteAsync($payload, 0, $payload.Length)
+                return [pscustomobject]@{
+                    Proc   = $proc
+                    Out    = $outTask
+                    Err    = $errTask
+                    Write  = $writeTask
+                    Closed = $false
+                }
+            }
+
+            $collectUlWorker = {
+                param($w)
+                $exitCode = 0
+                $stdoutText = ''
+                $stderrText = ''
+                try { $exitCode = [int]$w.Proc.ExitCode } catch { $exitCode = 28 }
+                try { $stdoutText = $w.Out.GetAwaiter().GetResult() } catch { }
+                try { $stderrText = $w.Err.GetAwaiter().GetResult() } catch { }
+
+                $outLines = @($stdoutText -split "`r?`n")
+                $statsLine = $outLines | Where-Object { $_ -match '^\s*\d{3}\|\d+\|[0-9.,]+\|[0-9.,]+\s*$' } | Select-Object -Last 1
+
+                $chunkBytes = [int64]0
+                $httpCode = 0
+                if ($statsLine) {
+                    $parts = $statsLine.Trim().Split('|')
+                    $httpCode = [int]$parts[0]
+                    $pBytes = Parse-InvariantDouble -Text $parts[1]
+                    if ($null -ne $pBytes) { $chunkBytes = [int64]$pBytes }
+                }
+
+                $errMsg = $null
+                $isFatal = $false
+                if ($httpCode -ge 400) {
+                    $errMsg = "HTTP $httpCode from upload endpoint"
+                    $isFatal = $true
+                } elseif ($chunkBytes -le 0 -and $exitCode -ne 0) {
+                    $cleanErr = if ($stderrText) { ($stderrText -replace '\s+', ' ').Trim() } else { '' }
+                    $errMsg = if (-not [string]::IsNullOrWhiteSpace($cleanErr)) { $cleanErr } else { "curl.exe upload failed (exit code $exitCode, HTTP $httpCode)" }
+                }
+
+                return [pscustomobject]@{
+                    Bytes   = if ($httpCode -lt 400 -and ($exitCode -eq 0 -or $exitCode -eq 28)) { $chunkBytes } else { [int64]0 }
+                    Error   = $errMsg
+                    IsFatal = $isFatal
+                }
+            }
+
+            try {
+                for ($i = 0; $i -lt $streams; $i++) {
+                    $activeWorkers.Add((& $startUlWorker $TargetDurationSec))
+                    $totalSpawns++
+                }
+
+                while ($overallSw.Elapsed.TotalSeconds -lt $TargetDurationSec -and $activeWorkers.Count -gt 0) {
+                    Start-Sleep -Milliseconds 50
+                    for ($i = $activeWorkers.Count - 1; $i -ge 0; $i--) {
+                        $w = $activeWorkers[$i]
+                        if (-not $w.Closed -and $w.Write.IsCompleted) {
+                            try { $w.Proc.StandardInput.Close() } catch { }
+                            $w.Closed = $true
+                        }
+                        if ($w.Proc.HasExited) {
+                            $res = & $collectUlWorker $w
+                            try { $w.Proc.Dispose() } catch { }
+                            $activeWorkers.RemoveAt($i)
+
+                            if ($res.Bytes -gt 0) { $totalBytes += $res.Bytes }
+                            if ($res.Error) { $lastError = $res.Error }
+                            if ($res.IsFatal) { $fatalHttpError = $true }
+
+                            $elapsedNow = $overallSw.Elapsed.TotalSeconds
+                            if (-not $fatalHttpError -and $elapsedNow -lt ($TargetDurationSec - 0.5) -and $elapsedNow -lt $hardCapSec -and $totalSpawns -lt $maxSpawns) {
+                                $remSec = [int][math]::Max(2, [math]::Ceiling($TargetDurationSec - $elapsedNow))
+                                $activeWorkers.Add((& $startUlWorker $remSec))
+                                $totalSpawns++
+                            }
+                        }
+                    }
+                }
+
+                foreach ($w in $activeWorkers) {
+                    if (-not $w.Closed) {
+                        try { $w.Proc.StandardInput.Close() } catch { }
+                        $w.Closed = $true
+                    }
+                    if (-not $w.Proc.HasExited) { $null = $w.Proc.WaitForExit(1500) }
+                    if (-not $w.Proc.HasExited) { try { $w.Proc.Kill() } catch { } }
+                    $res = & $collectUlWorker $w
+                    if ($res.Bytes -gt 0) { $totalBytes += $res.Bytes }
+                    if ($res.Error -and -not $lastError) { $lastError = $res.Error }
+                }
+            } catch {
+                $lastError = $_.Exception.Message
+            } finally {
+                foreach ($w in $activeWorkers) {
+                    try { if (-not $w.Closed) { $w.Proc.StandardInput.Close() } } catch { }
+                    try { if (-not $w.Proc.HasExited) { $w.Proc.Kill() } } catch { }
+                    try { $w.Proc.Dispose() } catch { }
+                }
+                $overallSw.Stop()
+            }
+
+            $wallSec = [math]::Max(0.05, $overallSw.Elapsed.TotalSeconds)
+            if ($totalBytes -gt 0) {
+                $mbps = [math]::Round((($totalBytes * 8.0) / $wallSec) / 1000000.0, 2)
+                return [ordered]@{
+                    tool            = 'curl.exe'
+                    bytes           = $totalBytes
+                    duration_sec    = [math]::Round($overallSw.Elapsed.TotalSeconds, 3)
+                    throughput_mbps = $mbps
+                    error           = $null
+                }
+            }
+            return [ordered]@{
+                tool            = 'curl.exe'
+                bytes           = 0
+                duration_sec    = [math]::Round($overallSw.Elapsed.TotalSeconds, 3)
+                throughput_mbps = $null
+                error           = if ($lastError) { $lastError } else { 'Upload transferred 0 bytes' }
+            }
+        }
+
         $payload = New-Object byte[] $chunkSizeBytes
         [int64]$totalBytes = 0
         [double]$activeTransferSec = 0.0
@@ -3344,7 +3678,7 @@ if ($rfScan.own_bssid_cipher -and $wifiLink.cipher) {
 
 Write-AuditProgress 'Phase 3/7: Inspecting adapter hardware, power management, NDIS filters, VPN/QoS, and WLAN events...'
 $adapterHardware = Get-AdapterHardwareAudit -InterfaceName $wifiLink.interface_name -AdapterDescription $wifiLink.description
-$systemAndFilters = Get-SystemAndFiltersAudit -InterfaceName $wifiLink.interface_name
+$systemAndFilters = Get-SystemAndFiltersAudit -InterfaceName $wifiLink.interface_name -EgressInterfaceName $egressRouting.active_interface -EgressInterfaceType $egressRouting.interface_type
 
 $gatewayIpRaw = $egressRouting.raw_gateway_ip
 $wanTarget = '1.1.1.1'

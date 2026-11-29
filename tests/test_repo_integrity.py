@@ -299,6 +299,11 @@ $result | ConvertTo-Json -Depth 5 -Compress
 
     def test_privacy_leak_scan(self) -> None:
         forbidden = [base64.b64decode(tok).decode("utf-8") for tok in _FORBIDDEN_TOKENS_B64]
+        local_path_markers = (
+            "c:" + "\\users\\",
+            "c:" + "/users/",
+            "file:" + "///",
+        )
         leaks = []
         scanned_rel = set()
 
@@ -317,8 +322,12 @@ $result | ConvertTo-Json -Depth 5 -Compress
             for token in forbidden:
                 if token.lower() in lowered:
                     leaks.append((rel_posix, token))
+            for marker in local_path_markers:
+                if marker in lowered:
+                    leaks.append((rel_posix, marker))
 
         self.assertIn("README.md", scanned_rel)
+        self.assertIn("CHANGELOG.md", scanned_rel)
         self.assertIn(".github/workflows/ci.yml", scanned_rel)
         self.assertTrue(any(p.startswith("references/") for p in scanned_rel), "references/ not scanned")
         self.assertTrue(any(p.startswith("prompts/") for p in scanned_rel), "prompts/ not scanned")

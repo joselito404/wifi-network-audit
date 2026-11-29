@@ -1763,6 +1763,7 @@ else
             set +e
             curl_out="$(dd if=/dev/zero bs=1048576 count=10 2>/dev/null | curl -sS -X POST -o /dev/null \
                 -A "$UA" -H "Referer: $REFERER" -H "Content-Type: application/octet-stream" \
+                -H "Expect:" -H "Transfer-Encoding: chunked" \
                 --data-binary @- --connect-timeout 8 --speed-time 8 --speed-limit 1024 --max-time "$max_t" \
                 -w '%{size_upload}|%{time_total}|%{http_code}' "$UPLOAD_URL" 2>"$ul_err_file")"
             curl_rc=$?
