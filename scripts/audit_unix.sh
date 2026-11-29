@@ -16,10 +16,17 @@ ANONYMIZE=1
 SKIP_LOAD=0
 PING_COUNT=20
 OUT_FILE=""
+QUIET=0
 WAN_TARGET="1.1.1.1"
 DNS_TEST_DOMAIN="cloudflare.com"
 UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 REFERER="https://speed.cloudflare.com/"
+
+log_progress() {
+    if [[ "$QUIET" -eq 0 ]]; then
+        printf '[wifi-audit] %s\n' "$1" >&2
+    fi
+}
 
 usage() {
     cat <<'EOF'
@@ -32,6 +39,7 @@ Options:
   --no-anonymize           Disable anonymization
   --skip-load              Skip Download/Upload load and bufferbloat tests
   --ping-count N           Number of sequential idle pings per target (default: 20)
+  -q, --quiet              Suppress stderr progress messages
   -h, --help               Show this help message
 EOF
 }
@@ -73,6 +81,10 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             shift 2
+            ;;
+        -q|--quiet)
+            QUIET=1
+            shift
             ;;
         -h|--help)
             usage
@@ -317,10 +329,14 @@ run_sequential_ping() {
     fi
 
     local raw_out
+    local deadline=$(( count + 5 ))
+    if (( deadline < 15 )); then
+        deadline=15
+    fi
     if [[ "$PLATFORM" == "macos" ]]; then
-        raw_out="$(ping -c "$count" -i 0.2 -W 1500 "$target" 2>/dev/null || true)"
+        raw_out="$(ping -n -c "$count" -i 0.2 -W 1000 "$target" 2>/dev/null || true)"
     else
-        raw_out="$(ping -c "$count" -i 0.2 -W 2 "$target" 2>/dev/null || true)"
+        raw_out="$(ping -n -c "$count" -i 0.2 -W 1 -w "$deadline" "$target" 2>/dev/null || true)"
     fi
 
     printf '%s\n' "$raw_out" | sed -nE 's/.*time=([0-9]+(\.[0-9]+)?).*/\1/p' > "$out_file"
@@ -649,8 +665,13 @@ fi
 # Strictly Sequential Idle Baseline Latency
 # ============================================================================
 
+log_progress "Phase 2/6: Running idle baseline pings ($PING_COUNT probes per target)..."
 GW_BASELINE_JSON="$(run_sequential_ping "$GATEWAY_IP" "$PING_COUNT")"
 WAN_BASELINE_JSON="$(run_sequential_ping "$WAN_TARGET" "$PING_COUNT")"
+WAN_ICMP_UNREACHABLE=0
+if printf '%s' "$WAN_BASELINE_JSON" | grep -q '"received":0' && ! printf '%s' "$WAN_BASELINE_JSON" | grep -q '"sent":0'; then
+    WAN_ICMP_UNREACHABLE=1
+fi
 
 # ============================================================================
 # Uncached DNS Latency
@@ -659,6 +680,7 @@ WAN_BASELINE_JSON="$(run_sequential_ping "$WAN_TARGET" "$PING_COUNT")"
 measure_dns_server_json() {
     local label="$1"
     local server="$2"
+    local max_queries="${3:-3}"
     local masked_server
     masked_server="$(protect_ip "$server")"
 
@@ -670,17 +692,29 @@ measure_dns_server_json() {
 
     local times_file="$TMP_DIR/dns_times.txt"
     : > "$times_file"
-    local q
-    for q in 1 2 3; do
+    local q=0
+    local ok_count=0
+    local consecutive_errors=0
+    while (( q < max_queries )); do
+        q=$((q + 1))
         local qt
         qt="$(dig +time=2 +tries=1 +stats "@$server" "$DNS_TEST_DOMAIN" A 2>/dev/null | awk '/Query time:/{print $4; exit}' || true)"
         if [[ "$qt" =~ ^[0-9]+$ ]]; then
             printf '%s\n' "$qt" >> "$times_file"
+            ok_count=$((ok_count + 1))
+            consecutive_errors=0
+        else
+            consecutive_errors=$((consecutive_errors + 1))
+            if (( ok_count == 0 && consecutive_errors >= 2 )); then
+                break
+            fi
         fi
-        sleep 0.1
+        if (( q < max_queries )); then
+            sleep 0.1
+        fi
     done
 
-    awk -v lbl="$label" -v srv="$masked_server" '
+    awk -v lbl="$label" -v srv="$masked_server" -v total="$max_queries" '
     BEGIN { n = 0; sum = 0; min = 1e9; max = 0 }
     /^[0-9]+$/ {
         v = $1 + 0; sum += v; n++
@@ -691,22 +725,31 @@ measure_dns_server_json() {
         if (n == 0) {
             printf "{\"label\":\"%s\",\"server\":\"%s\",\"avg_ms\":null,\"min_ms\":null,\"max_ms\":null,\"status\":\"error\"}", lbl, srv
         } else {
-            st = (n == 3) ? "ok" : "partial"
+            st = (n == total) ? "ok" : "partial"
             printf "{\"label\":\"%s\",\"server\":\"%s\",\"avg_ms\":%.2f,\"min_ms\":%.2f,\"max_ms\":%.2f,\"status\":\"%s\"}", lbl, srv, sum/n, min, max, st
         }
     }' "$times_file"
 }
 
+log_progress "Phase 3/6: Measuring uncached DNS latency..."
+DNS_QUERIES_PER_SERVER=3
+if [[ "$WAN_ICMP_UNREACHABLE" -eq 1 ]]; then
+    DNS_QUERIES_PER_SERVER=1
+fi
 DNS_RESULTS_ARR=()
 if [[ ${#DNS_SERVERS[@]} -gt 0 ]]; then
-    DNS_RESULTS_ARR+=("$(measure_dns_server_json "Current DNS" "${DNS_SERVERS[0]}")")
+    DNS_RESULTS_ARR+=("$(measure_dns_server_json "Current DNS" "${DNS_SERVERS[0]}" "$DNS_QUERIES_PER_SERVER")")
 fi
-DNS_RESULTS_ARR+=("$(measure_dns_server_json "Cloudflare" "1.1.1.1")")
-DNS_RESULTS_ARR+=("$(measure_dns_server_json "Google" "8.8.8.8")")
+DNS_RESULTS_ARR+=("$(measure_dns_server_json "Cloudflare" "1.1.1.1" "$DNS_QUERIES_PER_SERVER")")
+DNS_RESULTS_ARR+=("$(measure_dns_server_json "Google" "8.8.8.8" "$DNS_QUERIES_PER_SERVER")")
 if [[ -n "$GATEWAY_IP" ]]; then
-    DNS_RESULTS_ARR+=("$(measure_dns_server_json "Gateway" "$GATEWAY_IP")")
+    DNS_RESULTS_ARR+=("$(measure_dns_server_json "Gateway" "$GATEWAY_IP" "$DNS_QUERIES_PER_SERVER")")
 fi
 DNS_RESULTS_JSON="[$(IFS=,; printf '%s' "${DNS_RESULTS_ARR[*]}")]"
+ANY_DNS_OK=0
+if printf '%s' "$DNS_RESULTS_JSON" | grep -qE '"status":"(ok|partial)"'; then
+    ANY_DNS_OK=1
+fi
 
 DNS_CONF_ARR=()
 for ds in "${DNS_SERVERS[@]:-}"; do
@@ -742,9 +785,9 @@ run_bg_ping() {
         return
     fi
     if [[ "$PLATFORM" == "macos" ]]; then
-        ping -i 0.2 "$target" > "$out_file" 2>/dev/null &
+        ping -n -i 0.2 "$target" > "$out_file" 2>/dev/null &
     else
-        ping -i 0.2 "$target" > "$out_file" 2>/dev/null &
+        ping -n -i 0.2 "$target" > "$out_file" 2>/dev/null &
     fi
     echo $!
 }
@@ -769,7 +812,23 @@ stop_bg_ping_stats() {
 LOAD_ERROR=""
 LOAD_TEST_JSON='{"skipped":true,"tool":null,"load_error":null,"download":null,"upload":null}'
 
-if [[ "$SKIP_LOAD" -eq 0 ]]; then
+if [[ "$SKIP_LOAD" -eq 1 ]]; then
+    log_progress "Phase 4-5/6: Skipping load test (--skip-load)."
+elif [[ "$WAN_ICMP_UNREACHABLE" -eq 1 && "$ANY_DNS_OK" -eq 0 ]]; then
+    LOAD_ERROR="WAN unreachable during baseline (100% ICMP loss to ${WAN_TARGET} and 0 DNS responses); load test skipped"
+    log_progress "Phase 4-5/6: Skipping load test ($LOAD_ERROR)."
+    LOAD_TEST_JSON="$(cat <<EOF
+{
+    "skipped": true,
+    "tool": null,
+    "load_error": "$(json_escape "$LOAD_ERROR")",
+    "network_quality_note": null,
+    "download": null,
+    "upload": null
+  }
+EOF
+)"
+else
     BASE_GW_AVG="$(extract_avg_ms "$GW_BASELINE_JSON")"
     BASE_WAN_AVG="$(extract_avg_ms "$WAN_BASELINE_JSON")"
     LOAD_TOOL="curl + ping"
@@ -813,6 +872,7 @@ EOF
 )"
     else
         # Phase 1: Download 100 MB (or iperf3 on Linux if IPERF3_SERVER is set)
+        log_progress "Phase 4/6: Running Download load test & bufferbloat probe..."
         DL_GW_RAW="$TMP_DIR/dl_gw.txt"
         DL_WAN_RAW="$TMP_DIR/dl_wan.txt"
         PID_GW="$(run_bg_ping "$GATEWAY_IP" "$DL_GW_RAW")"
@@ -821,10 +881,11 @@ EOF
         DL_BYTES=0; DL_SEC=0; DL_MBPS="null"
         if [[ "$USE_IPERF3" -eq 1 ]]; then
             LOAD_TOOL="iperf3 + ping"
-            iperf_dl="$(iperf3 -c "$IPERF3_SERVER" -R -t 6 -J 2>/dev/null || true)"
+            iperf_dl="$(iperf3 -c "$IPERF3_SERVER" --connect-timeout 5000 -R -t 6 -J 2>/dev/null || true)"
             DL_MBPS="$(printf '%s' "$iperf_dl" | awk '/"bits_per_second"/{val=$2} END{gsub(/,/,"",val); if (val+0>0) printf "%.2f", (val+0)/1e6; else print "null"}')"
         elif [[ "$HAS_CURL" -eq 1 ]]; then
-            curl_dl="$(curl -sS -L -o /dev/null -A "$UA" -H "Referer: $REFERER" --max-time 60 \
+            curl_dl="$(curl -sS -L -o /dev/null -A "$UA" -H "Referer: $REFERER" \
+                --connect-timeout 8 --speed-time 10 --speed-limit 1024 --max-time 30 \
                 -w '%{size_download}|%{time_total}' 'https://speed.cloudflare.com/__down?bytes=104857600' 2>/dev/null || true)"
             DL_BYTES="$(printf '%s' "$curl_dl" | cut -d'|' -f1)"
             DL_SEC="$(printf '%s' "$curl_dl" | cut -d'|' -f2)"
@@ -838,35 +899,47 @@ EOF
         DL_GW_BLOAT="$(calc_delta_json "$(extract_avg_ms "$DL_GW_STATS")" "$BASE_GW_AVG")"
         DL_WAN_BLOAT="$(calc_delta_json "$(extract_avg_ms "$DL_WAN_STATS")" "$BASE_WAN_AVG")"
 
-        # 2-second drain pause between Download and Upload phases
-        sleep 2
+        # Short-circuit Upload if Download failed with 0 bytes transferred
+        if [[ "$DL_MBPS" == "null" ]]; then
+            log_progress "Phase 5/6: Skipping Upload test because Download transferred 0 bytes."
+            LOAD_ERROR="Download failed with 0 bytes; upload phase skipped"
+            UL_BYTES=0; UL_SEC=0; UL_MBPS="null"
+            UL_GW_STATS='{"sent":0,"received":0,"loss_pct":0,"min_ms":null,"avg_ms":null,"p95_ms":null,"max_ms":null}'
+            UL_WAN_STATS='{"sent":0,"received":0,"loss_pct":0,"min_ms":null,"avg_ms":null,"p95_ms":null,"max_ms":null}'
+            UL_GW_BLOAT="null"
+            UL_WAN_BLOAT="null"
+        else
+            # 2-second drain pause between Download and Upload phases
+            sleep 2
 
-        # Phase 2: Upload 25 MB in-memory stream
-        UL_GW_RAW="$TMP_DIR/ul_gw.txt"
-        UL_WAN_RAW="$TMP_DIR/ul_wan.txt"
-        PID_GW="$(run_bg_ping "$GATEWAY_IP" "$UL_GW_RAW")"
-        PID_WAN="$(run_bg_ping "$WAN_TARGET" "$UL_WAN_RAW")"
+            # Phase 2: Upload 25 MB in-memory stream
+            log_progress "Phase 5/6: Running Upload load test & bufferbloat probe..."
+            UL_GW_RAW="$TMP_DIR/ul_gw.txt"
+            UL_WAN_RAW="$TMP_DIR/ul_wan.txt"
+            PID_GW="$(run_bg_ping "$GATEWAY_IP" "$UL_GW_RAW")"
+            PID_WAN="$(run_bg_ping "$WAN_TARGET" "$UL_WAN_RAW")"
 
-        UL_BYTES=26214400; UL_SEC=0; UL_MBPS="null"
-        if [[ "$USE_IPERF3" -eq 1 ]]; then
-            iperf_ul="$(iperf3 -c "$IPERF3_SERVER" -t 6 -J 2>/dev/null || true)"
-            UL_MBPS="$(printf '%s' "$iperf_ul" | awk '/"bits_per_second"/{val=$2} END{gsub(/,/,"",val); if (val+0>0) printf "%.2f", (val+0)/1e6; else print "null"}')"
-        elif [[ "$HAS_CURL" -eq 1 ]]; then
-            curl_ul="$(head -c 26214400 /dev/zero | curl -sS -X POST -o /dev/null \
-                -A "$UA" -H "Referer: $REFERER" -H "Content-Type: application/octet-stream" \
-                --data-binary @- --max-time 60 \
-                -w '%{size_upload}|%{time_total}' 'https://speed.cloudflare.com/__up' 2>/dev/null || true)"
-            UL_BYTES="$(printf '%s' "$curl_ul" | cut -d'|' -f1)"
-            UL_SEC="$(printf '%s' "$curl_ul" | cut -d'|' -f2)"
-            if [[ "$UL_BYTES" =~ ^[0-9]+$ && "$UL_SEC" =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( UL_BYTES > 0 )); then
-                UL_MBPS="$(awk -v b="$UL_BYTES" -v s="$UL_SEC" 'BEGIN { if (s > 0) printf "%.2f", (b * 8.0 / s) / 1000000.0; else print "null" }')"
+            UL_BYTES=26214400; UL_SEC=0; UL_MBPS="null"
+            if [[ "$USE_IPERF3" -eq 1 ]]; then
+                iperf_ul="$(iperf3 -c "$IPERF3_SERVER" --connect-timeout 5000 -t 6 -J 2>/dev/null || true)"
+                UL_MBPS="$(printf '%s' "$iperf_ul" | awk '/"bits_per_second"/{val=$2} END{gsub(/,/,"",val); if (val+0>0) printf "%.2f", (val+0)/1e6; else print "null"}')"
+            elif [[ "$HAS_CURL" -eq 1 ]]; then
+                curl_ul="$(head -c 26214400 /dev/zero | curl -sS -X POST -o /dev/null \
+                    -A "$UA" -H "Referer: $REFERER" -H "Content-Type: application/octet-stream" \
+                    --data-binary @- --connect-timeout 8 --speed-time 10 --speed-limit 1024 --max-time 30 \
+                    -w '%{size_upload}|%{time_total}' 'https://speed.cloudflare.com/__up' 2>/dev/null || true)"
+                UL_BYTES="$(printf '%s' "$curl_ul" | cut -d'|' -f1)"
+                UL_SEC="$(printf '%s' "$curl_ul" | cut -d'|' -f2)"
+                if [[ "$UL_BYTES" =~ ^[0-9]+$ && "$UL_SEC" =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( UL_BYTES > 0 )); then
+                    UL_MBPS="$(awk -v b="$UL_BYTES" -v s="$UL_SEC" 'BEGIN { if (s > 0) printf "%.2f", (b * 8.0 / s) / 1000000.0; else print "null" }')"
+                fi
             fi
-        fi
 
-        UL_GW_STATS="$(stop_bg_ping_stats "$PID_GW" "$UL_GW_RAW")"
-        UL_WAN_STATS="$(stop_bg_ping_stats "$PID_WAN" "$UL_WAN_RAW")"
-        UL_GW_BLOAT="$(calc_delta_json "$(extract_avg_ms "$UL_GW_STATS")" "$BASE_GW_AVG")"
-        UL_WAN_BLOAT="$(calc_delta_json "$(extract_avg_ms "$UL_WAN_STATS")" "$BASE_WAN_AVG")"
+            UL_GW_STATS="$(stop_bg_ping_stats "$PID_GW" "$UL_GW_RAW")"
+            UL_WAN_STATS="$(stop_bg_ping_stats "$PID_WAN" "$UL_WAN_RAW")"
+            UL_GW_BLOAT="$(calc_delta_json "$(extract_avg_ms "$UL_GW_STATS")" "$BASE_GW_AVG")"
+            UL_WAN_BLOAT="$(calc_delta_json "$(extract_avg_ms "$UL_WAN_STATS")" "$BASE_WAN_AVG")"
+        fi
 
         LOAD_TEST_JSON="$(cat <<EOF
 {
@@ -897,6 +970,8 @@ EOF
 )"
     fi
 fi
+
+log_progress "Phase 6/6: Rendering report..."
 
 # ============================================================================
 # Assemble Canonical JSON & Render Output

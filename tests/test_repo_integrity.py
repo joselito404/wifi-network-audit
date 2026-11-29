@@ -290,6 +290,136 @@ $result | ConvertTo-Json -Depth 5 -Compress
         self.assertTrue(any(p.startswith("prompts/") for p in scanned_rel), "prompts/ not scanned")
         self.assertEqual(leaks, [], msg=f"Privacy leak(s) detected in repository: {leaks}")
 
+    def test_timeout_guards_and_parity(self) -> None:
+        ps_text = (REPO_ROOT / "scripts" / "audit_windows.ps1").read_text(encoding="utf-8")
+        sh_text = (REPO_ROOT / "scripts" / "audit_unix.sh").read_text(encoding="utf-8")
+
+        # Windows bounded timeouts & progress
+        self.assertIn("--connect-timeout", ps_text)
+        self.assertIn("--speed-time", ps_text)
+        self.assertIn("--speed-limit", ps_text)
+        self.assertIn("[int]$MaxTimeSec = 30", ps_text)
+        self.assertIn("[switch]$Quiet", ps_text)
+        self.assertIn("[Console]::Error.WriteLine", ps_text)
+        self.assertIn("wanIcmpUnreachable -and -not $anyDnsOk", ps_text)
+
+        # Unix parity for bounded timeouts & progress
+        self.assertIn("--connect-timeout 8", sh_text)
+        self.assertIn("--speed-time 10", sh_text)
+        self.assertIn("--speed-limit 1024", sh_text)
+        self.assertIn("--max-time 30", sh_text)
+        self.assertIn("-q|--quiet)", sh_text)
+        self.assertIn('WAN_ICMP_UNREACHABLE" -eq 1 && "$ANY_DNS_OK" -eq 0', sh_text)
+
+    def test_windows_dns_and_load_short_circuit(self) -> None:
+        ps_script = REPO_ROOT / "scripts" / "audit_windows.ps1"
+        ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+        self.assertIsNotNone(ps_exe, "PowerShell executable not found on PATH")
+
+        ps_harness = rf"""
+$ErrorActionPreference = 'Stop'
+$scriptPath = '{ps_script}'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) {{ throw 'AST parse errors' }}
+
+$needed = @(
+    'Get-Percentile',
+    'ConvertTo-LatencyStats',
+    'Get-DnsLatencyAudit',
+    'Invoke-CloudflareDownload',
+    'Invoke-LoadAndBufferbloatAudit'
+)
+$funcs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($needed -contains $n.Name) }}, $true)
+if ($funcs.Count -ne $needed.Count) {{ throw "Expected $($needed.Count) functions, found $($funcs.Count)" }}
+foreach ($fn in $funcs) {{ Invoke-Expression $fn.Extent.Text }}
+
+function Write-AuditProgress {{ param([string]$Message) }}
+function Protect-IpAddress {{ param([string]$Ip) return $Ip }}
+function Get-DnsClientServerAddress {{ $null }}
+
+# 1) DNS early bailout: consecutive errors cap at 2 (normal) and 1 (WanUnreachable)
+$script:dnsCalls = 0
+function Resolve-DnsName {{
+    $script:dnsCalls++
+    throw 'DNS timeout simulated'
+}}
+
+$dnsNormal = Get-DnsLatencyAudit -InterfaceName 'Wi-Fi' -GatewayIp '192.168.1.1' -QueriesPerServer 3 -MaxConsecutiveErrors 2 -WanUnreachable $false
+$callsNormal = $script:dnsCalls
+
+$script:dnsCalls = 0
+$dnsUnreachable = Get-DnsLatencyAudit -InterfaceName 'Wi-Fi' -GatewayIp '192.168.1.1' -QueriesPerServer 3 -MaxConsecutiveErrors 2 -WanUnreachable $true
+$callsUnreachable = $script:dnsCalls
+
+# 2) curl.exe failure must NOT fall back to .NET HttpClient
+function Get-Command {{
+    param([string]$Name)
+    if ($Name -eq 'curl.exe') {{ return [pscustomobject]@{{ Name = 'curl.exe' }} }}
+    return $null
+}}
+function curl.exe {{
+    $global:LASTEXITCODE = 28
+    @('curl: (28) Connection timed out after 8001 milliseconds', '0|8.001|0')
+}}
+$dlFail = Invoke-CloudflareDownload -Bytes 104857600
+
+# 3) Load test short-circuits Upload when Download returns 0 bytes + error
+$script:uploadCalled = $false
+function Start-BackgroundPingProbe {{ param([string]$Target) return [ordered]@{{ Target = $Target }} }}
+function Stop-BackgroundPingProbe {{ param($Probe) return (ConvertTo-LatencyStats -RttSamples @() -SentCount 2) }}
+function Invoke-CloudflareDownload {{
+    return [ordered]@{{
+        tool            = 'curl.exe'
+        bytes           = 0
+        duration_sec    = 0
+        throughput_mbps = $null
+        error           = 'curl: (28) Connection timed out'
+    }}
+}}
+function Invoke-CloudflareUpload {{
+    $script:uploadCalled = $true
+    throw 'Upload should not be called when download failed with 0 bytes'
+}}
+$baseStats = ConvertTo-LatencyStats -RttSamples @(10.0) -SentCount 1
+$loadRes = Invoke-LoadAndBufferbloatAudit -GatewayIp '192.168.1.1' -WanTarget '1.1.1.1' -BaselineGateway $baseStats -BaselineWan $baseStats
+
+[ordered]@{{
+    calls_normal      = $callsNormal
+    calls_unreachable = $callsUnreachable
+    dns_count         = $dnsNormal.results.Count
+    dl_fail_tool      = $dlFail.tool
+    dl_fail_bytes     = $dlFail.bytes
+    dl_fail_error     = $dlFail.error
+    upload_called     = $script:uploadCalled
+    load_tool         = $loadRes.tool
+    ul_error          = $loadRes.upload.error
+    ul_bytes          = $loadRes.upload.bytes
+}} | ConvertTo-Json -Depth 5 -Compress
+"""
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"PowerShell harness failed:\n{proc.stderr}\n{proc.stdout}")
+        data = json.loads(proc.stdout.strip())
+        # 3 targets (1.1.1.1, 8.8.8.8, Gateway): 2 calls each = 6 (not 9); WanUnreachable: 1 call each = 3
+        self.assertEqual(data["dns_count"], 3)
+        self.assertEqual(data["calls_normal"], 6)
+        self.assertEqual(data["calls_unreachable"], 3)
+        # curl.exe failure returns immediately as curl.exe (never falls back to .NET HttpClient)
+        self.assertEqual(data["dl_fail_tool"], "curl.exe")
+        self.assertEqual(data["dl_fail_bytes"], 0)
+        self.assertIn("Connection timed out", data["dl_fail_error"])
+        # Upload short-circuited after Download 0-byte failure
+        self.assertFalse(data["upload_called"])
+        self.assertEqual(data["load_tool"], "curl.exe / skipped")
+        self.assertEqual(data["ul_bytes"], 0)
+        self.assertIn("Skipped upload", data["ul_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

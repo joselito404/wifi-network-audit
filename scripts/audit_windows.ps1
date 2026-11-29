@@ -28,11 +28,20 @@ param(
     [ValidateRange(1, 200)]
     [int]$PingCount = 20,
 
-    [string]$OutFile = ''
+    [string]$OutFile = '',
+
+    [switch]$Quiet
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Write-AuditProgress {
+    param([string]$Message)
+    if (-not $Quiet) {
+        try { [Console]::Error.WriteLine("[wifi-audit] $Message") } catch { }
+    }
+}
 
 # ============================================================================
 # Anonymization Helpers
@@ -977,18 +986,31 @@ function Invoke-SequentialPing {
     param(
         [string]$Target,
         [int]$Count = 20,
-        [int]$TimeoutMs = 1500,
-        [int]$IntervalMs = 100
+        [int]$TimeoutMs = 1000,
+        [int]$IntervalMs = 100,
+        [int]$MaxDurationSec = 0
     )
 
     if ([string]::IsNullOrWhiteSpace($Target)) {
         return ConvertTo-LatencyStats -RttSamples @() -SentCount 0
     }
 
+    $effectiveMaxSec = if ($MaxDurationSec -gt 0) {
+        $MaxDurationSec
+    } else {
+        [math]::Max(15, [int][math]::Ceiling($Count * 1.25))
+    }
+
     $samples = New-Object System.Collections.Generic.List[double]
+    $sent = 0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $ping = New-Object System.Net.NetworkInformation.Ping
     try {
         for ($i = 0; $i -lt $Count; $i++) {
+            if ($i -gt 0 -and $sw.Elapsed.TotalSeconds -ge $effectiveMaxSec) {
+                break
+            }
+            $sent++
             try {
                 $reply = $ping.Send($Target, $TimeoutMs)
                 if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
@@ -996,14 +1018,18 @@ function Invoke-SequentialPing {
                 }
             } catch { }
             if ($i -lt ($Count - 1) -and $IntervalMs -gt 0) {
+                if ($sw.Elapsed.TotalSeconds -ge $effectiveMaxSec) {
+                    break
+                }
                 Start-Sleep -Milliseconds $IntervalMs
             }
         }
     } finally {
+        $sw.Stop()
         $ping.Dispose()
     }
 
-    return ConvertTo-LatencyStats -RttSamples $samples.ToArray() -SentCount $Count
+    return ConvertTo-LatencyStats -RttSamples $samples.ToArray() -SentCount $sent
 }
 
 # ============================================================================
@@ -1015,7 +1041,10 @@ function Get-DnsLatencyAudit {
         [string]$InterfaceName,
         [string]$GatewayIp,
         [string]$TestDomain = 'cloudflare.com',
-        [int]$QueriesPerServer = 3
+        [int]$QueriesPerServer = 3,
+        [int]$MaxConsecutiveErrors = 2,
+        [int]$MaxSecondsPerServer = 6,
+        [bool]$WanUnreachable = $false
     )
 
     $configured = @()
@@ -1038,22 +1067,34 @@ function Get-DnsLatencyAudit {
         $targets.Add([ordered]@{ label = 'Gateway'; server = $GatewayIp })
     }
 
+    $effectiveQueries = if ($WanUnreachable) { 1 } else { $QueriesPerServer }
+
     $results = New-Object System.Collections.Generic.List[object]
     foreach ($t in $targets) {
         $times = New-Object System.Collections.Generic.List[double]
         $status = 'ok'
-        for ($q = 0; $q -lt $QueriesPerServer; $q++) {
+        $consecutiveErrors = 0
+        $serverSw = [System.Diagnostics.Stopwatch]::StartNew()
+        for ($q = 0; $q -lt $effectiveQueries; $q++) {
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             try {
                 $null = Resolve-DnsName -Name $TestDomain -Type A -DnsOnly -NoHostsFile -QuickTimeout -Server $t.server -ErrorAction Stop
                 $sw.Stop()
                 $times.Add([math]::Round($sw.Elapsed.TotalMilliseconds, 2))
+                $consecutiveErrors = 0
             } catch {
                 $sw.Stop()
                 $status = 'error'
+                $consecutiveErrors++
             }
-            Start-Sleep -Milliseconds 100
+            if ($times.Count -eq 0 -and ($consecutiveErrors -ge $MaxConsecutiveErrors -or $serverSw.Elapsed.TotalSeconds -ge $MaxSecondsPerServer)) {
+                break
+            }
+            if ($q -lt ($effectiveQueries - 1)) {
+                Start-Sleep -Milliseconds 100
+            }
         }
+        $serverSw.Stop()
 
         if ($times.Count -gt 0) {
             $m = $times | Measure-Object -Minimum -Maximum -Average
@@ -1063,7 +1104,7 @@ function Get-DnsLatencyAudit {
                 avg_ms = [math]::Round($m.Average, 2)
                 min_ms = [math]::Round($m.Minimum, 2)
                 max_ms = [math]::Round($m.Maximum, 2)
-                status = if ($times.Count -eq $QueriesPerServer) { 'ok' } else { 'partial' }
+                status = if ($times.Count -eq $effectiveQueries) { 'ok' } else { 'partial' }
             })
         } else {
             $results.Add([ordered]@{
@@ -1131,64 +1172,117 @@ function Stop-BackgroundPingProbe {
     param($Probe)
     if ($Probe -and $Probe.PowerShell) {
         $Probe.State.Stop = $true
-        try { $Probe.PowerShell.EndInvoke($Probe.Handle) } catch { }
+        try {
+            if ($Probe.Handle -and $Probe.Handle.AsyncWaitHandle) {
+                $completed = $Probe.Handle.AsyncWaitHandle.WaitOne(3000)
+                if (-not $completed) {
+                    $Probe.PowerShell.Stop()
+                }
+            }
+            $Probe.PowerShell.EndInvoke($Probe.Handle)
+        } catch { }
         $Probe.PowerShell.Dispose()
     }
     return ConvertTo-LatencyStats -RttSamples $Probe.State.Samples.ToArray() -SentCount $Probe.State.Sent
 }
 
 function Invoke-CloudflareDownload {
-    param([int64]$Bytes = 104857600) # 100 MB
+    param(
+        [int64]$Bytes = 104857600, # 100 MB
+        [int]$ConnectTimeoutSec = 8,
+        [int]$MaxTimeSec = 30,
+        [int]$LowSpeedTimeSec = 10,
+        [int]$LowSpeedLimitBytesPerSec = 1024
+    )
 
     $url = "https://speed.cloudflare.com/__down?bytes=$Bytes"
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
     $referer = 'https://speed.cloudflare.com/'
 
-    # Prefer curl.exe when available
+    # Prefer curl.exe when available; do NOT fall back to .NET HttpClient on network/timeout failure
+    # (falling back would double the timeout budget on degraded/offline links).
     $curlCmd = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
     if ($curlCmd) {
+        $prevEap = $ErrorActionPreference
         try {
-            $out = & curl.exe -sS -L -o NUL `
+            $ErrorActionPreference = 'Continue'
+            $rawOut = & curl.exe -sS -L -o NUL `
                 -A $ua `
                 -H "Referer: $referer" `
-                --max-time 60 `
-                -w '%{size_download}|%{time_total}|%{speed_download}' `
+                --connect-timeout $ConnectTimeoutSec `
+                --max-time $MaxTimeSec `
+                --speed-time $LowSpeedTimeSec `
+                --speed-limit $LowSpeedLimitBytesPerSec `
+                -w "`n%{size_download}|%{time_total}|%{speed_download}" `
                 $url 2>&1
-            $parts = ([string]$out).Trim().Split('|')
-            if ($parts.Length -eq 3 -and [double]$parts[0] -gt 0 -and [double]$parts[1] -gt 0) {
+            $exitCode = $LASTEXITCODE
+            $lines = @($rawOut | ForEach-Object { [string]$_ })
+            $statsLine = $lines | Where-Object { $_ -match '^\s*\d+\|[0-9]+(?:\.[0-9]+)?\|[0-9]+(?:\.[0-9]+)?\s*$' } | Select-Object -Last 1
+            if ($statsLine) {
+                $parts = $statsLine.Trim().Split('|')
                 $dlBytes = [int64][double]$parts[0]
                 $sec = [double]$parts[1]
-                $mbps = [math]::Round((($dlBytes * 8.0) / $sec) / 1000000.0, 2)
-                return [ordered]@{
-                    tool            = 'curl.exe'
-                    bytes           = $dlBytes
-                    duration_sec    = [math]::Round($sec, 3)
-                    throughput_mbps = $mbps
-                    error           = $null
+                if ($dlBytes -gt 0 -and $sec -gt 0) {
+                    $mbps = [math]::Round((($dlBytes * 8.0) / $sec) / 1000000.0, 2)
+                    return [ordered]@{
+                        tool            = 'curl.exe'
+                        bytes           = $dlBytes
+                        duration_sec    = [math]::Round($sec, 3)
+                        throughput_mbps = $mbps
+                        error           = $null
+                    }
                 }
             }
-        } catch { }
+
+            $errLines = @($lines | Where-Object { $_ -notmatch '^\s*\d+\|[0-9]+(?:\.[0-9]+)?\|[0-9]+(?:\.[0-9]+)?\s*$' -and -not [string]::IsNullOrWhiteSpace($_) })
+            $errMsg = if ($errLines.Count -gt 0) { ($errLines -join ' ').Trim() } else { "curl.exe failed (exit code $exitCode)" }
+            return [ordered]@{
+                tool            = 'curl.exe'
+                bytes           = 0
+                duration_sec    = 0
+                throughput_mbps = $null
+                error           = $errMsg
+            }
+        } catch {
+            return [ordered]@{
+                tool            = 'curl.exe'
+                bytes           = 0
+                duration_sec    = 0
+                throughput_mbps = $null
+                error           = $_.Exception.Message
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
 
-    # Fallback: .NET HttpClient streaming in memory
+    # Fallback: .NET HttpClient streaming in memory (only when curl.exe is not installed)
     try {
         Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
         $client = New-Object System.Net.Http.HttpClient
-        $client.Timeout = [TimeSpan]::FromSeconds(60)
+        $client.Timeout = [TimeSpan]::FromSeconds($MaxTimeSec)
         $client.DefaultRequestHeaders.Add('User-Agent', $ua)
         $client.DefaultRequestHeaders.Add('Referer', $referer)
+        $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($MaxTimeSec))
         try {
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cts.Token).GetAwaiter().GetResult()
             $resp.EnsureSuccessStatusCode() | Out-Null
             $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
             $buffer = New-Object byte[] 65536
             [int64]$totalRead = 0
-            while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                $totalRead += $read
+            try {
+                while ($true) {
+                    $read = $stream.ReadAsync($buffer, 0, $buffer.Length, $cts.Token).GetAwaiter().GetResult()
+                    if ($read -le 0) { break }
+                    $totalRead += $read
+                }
+            } catch [System.OperationCanceledException] {
+                if ($totalRead -le 0) { throw }
+            } finally {
+                $stream.Dispose()
             }
             $sw.Stop()
-            $stream.Dispose()
             $sec = [math]::Max($sw.Elapsed.TotalSeconds, 0.001)
             $mbps = [math]::Round((($totalRead * 8.0) / $sec) / 1000000.0, 2)
             return [ordered]@{
@@ -1199,6 +1293,7 @@ function Invoke-CloudflareDownload {
                 error           = $null
             }
         } finally {
+            $cts.Dispose()
             $client.Dispose()
         }
     } catch {
@@ -1213,7 +1308,10 @@ function Invoke-CloudflareDownload {
 }
 
 function Invoke-CloudflareUpload {
-    param([int]$Bytes = 26214400) # 25 MB in-memory payload
+    param(
+        [int]$Bytes = 26214400, # 25 MB in-memory payload
+        [int]$MaxTimeSec = 30
+    )
 
     $url = 'https://speed.cloudflare.com/__up'
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
@@ -1223,14 +1321,15 @@ function Invoke-CloudflareUpload {
         Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
         $payload = New-Object byte[] $Bytes
         $client = New-Object System.Net.Http.HttpClient
-        $client.Timeout = [TimeSpan]::FromSeconds(60)
+        $client.Timeout = [TimeSpan]::FromSeconds($MaxTimeSec)
         $client.DefaultRequestHeaders.Add('User-Agent', $ua)
         $client.DefaultRequestHeaders.Add('Referer', $referer)
+        $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($MaxTimeSec))
         try {
             $content = New-Object System.Net.Http.ByteArrayContent -ArgumentList (,$payload)
             $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $resp = $client.PostAsync($url, $content).GetAwaiter().GetResult()
+            $resp = $client.PostAsync($url, $content, $cts.Token).GetAwaiter().GetResult()
             $resp.EnsureSuccessStatusCode() | Out-Null
             $sw.Stop()
             $sec = [math]::Max($sw.Elapsed.TotalSeconds, 0.001)
@@ -1243,6 +1342,7 @@ function Invoke-CloudflareUpload {
                 error           = $null
             }
         } finally {
+            $cts.Dispose()
             $client.Dispose()
         }
     } catch {
@@ -1265,21 +1365,37 @@ function Invoke-LoadAndBufferbloatAudit {
     )
 
     # Phase 1: Download 100 MB + parallel ICMP probing
+    Write-AuditProgress 'Phase 4/6: Running Download load test & bufferbloat probe...'
     $dlGwProbe = Start-BackgroundPingProbe -Target $GatewayIp
     $dlWanProbe = Start-BackgroundPingProbe -Target $WanTarget
     $dlTransfer = Invoke-CloudflareDownload -Bytes 104857600
     $dlGwStats = Stop-BackgroundPingProbe -Probe $dlGwProbe
     $dlWanStats = Stop-BackgroundPingProbe -Probe $dlWanProbe
 
-    # 2-second drain pause between Download and Upload phases
-    Start-Sleep -Seconds 2
+    # Short-circuit Upload when Download transferred 0 bytes and failed (avoids redundant timeout)
+    if ($dlTransfer.bytes -le 0 -and -not [string]::IsNullOrWhiteSpace($dlTransfer.error)) {
+        Write-AuditProgress 'Phase 5/6: Skipping Upload test because Download failed with 0 bytes.'
+        $ulTransfer = [ordered]@{
+            tool            = 'skipped'
+            bytes           = 0
+            duration_sec    = 0
+            throughput_mbps = $null
+            error           = "Skipped upload after download failure: $($dlTransfer.error)"
+        }
+        $ulGwStats = ConvertTo-LatencyStats -RttSamples @() -SentCount 0
+        $ulWanStats = ConvertTo-LatencyStats -RttSamples @() -SentCount 0
+    } else {
+        # 2-second drain pause between Download and Upload phases
+        Start-Sleep -Seconds 2
 
-    # Phase 2: Upload 25 MB in-memory + parallel ICMP probing
-    $ulGwProbe = Start-BackgroundPingProbe -Target $GatewayIp
-    $ulWanProbe = Start-BackgroundPingProbe -Target $WanTarget
-    $ulTransfer = Invoke-CloudflareUpload -Bytes 26214400
-    $ulGwStats = Stop-BackgroundPingProbe -Probe $ulGwProbe
-    $ulWanStats = Stop-BackgroundPingProbe -Probe $ulWanProbe
+        # Phase 2: Upload 25 MB in-memory + parallel ICMP probing
+        Write-AuditProgress 'Phase 5/6: Running Upload load test & bufferbloat probe...'
+        $ulGwProbe = Start-BackgroundPingProbe -Target $GatewayIp
+        $ulWanProbe = Start-BackgroundPingProbe -Target $WanTarget
+        $ulTransfer = Invoke-CloudflareUpload -Bytes 26214400
+        $ulGwStats = Stop-BackgroundPingProbe -Probe $ulGwProbe
+        $ulWanStats = Stop-BackgroundPingProbe -Probe $ulWanProbe
+    }
 
     $calcDelta = {
         param($loaded, $idle)
@@ -1405,7 +1521,11 @@ function Format-ReportMarkdown {
     [void]$sb.AppendLine('## 6. Load Test & Bufferbloat (Sequential DL -> 2s Drain -> UL)')
     [void]$sb.AppendLine('')
     if ($lt.skipped) {
-        [void]$sb.AppendLine('_Skipped (`-SkipLoadTest`)._')
+        if ($lt.Contains('load_error') -and -not [string]::IsNullOrWhiteSpace($lt.load_error)) {
+            [void]$sb.AppendLine("_Skipped ($($lt.load_error))._")
+        } else {
+            [void]$sb.AppendLine('_Skipped (`-SkipLoadTest`)._')
+        }
     } else {
         [void]$sb.AppendLine('| Phase | Throughput | Gateway Avg (Delta) | WAN Avg (Delta) | Gateway Loss | WAN Loss |')
         [void]$sb.AppendLine('| :--- | :---: | :---: | :---: | :---: | :---: |')
@@ -1422,6 +1542,7 @@ function Format-ReportMarkdown {
 # Main Execution (STRICTLY SEQUENTIAL)
 # ============================================================================
 
+Write-AuditProgress 'Phase 1/6: Collecting Wi-Fi link, RF scan, USB, and VPN diagnostics...'
 $wifiLink = Get-WifiLinkAudit
 $rfScan = Get-RfScanAudit -OwnSsid $wifiLink.raw_ssid -OwnBssid $wifiLink.raw_bssid
 $usbAudit = Get-UsbWifiAudit -InterfaceName $wifiLink.interface_name -AdapterDescription $wifiLink.description
@@ -1431,17 +1552,33 @@ $gatewayIp = Get-DefaultGatewayIpv4 -InterfaceName $wifiLink.interface_name
 $wanTarget = '1.1.1.1'
 
 # Strictly sequential idle baseline pings (never concurrent with load)
+Write-AuditProgress "Phase 2/6: Running idle baseline pings ($PingCount probes per target)..."
 $gwBaseline = Invoke-SequentialPing -Target $gatewayIp -Count $PingCount
 $wanBaseline = Invoke-SequentialPing -Target $wanTarget -Count $PingCount
+$wanIcmpUnreachable = ($wanBaseline.sent -gt 0 -and $wanBaseline.received -eq 0)
 
-$dnsAudit = Get-DnsLatencyAudit -InterfaceName $wifiLink.interface_name -GatewayIp $gatewayIp
+Write-AuditProgress 'Phase 3/6: Measuring uncached DNS latency...'
+$dnsAudit = Get-DnsLatencyAudit -InterfaceName $wifiLink.interface_name -GatewayIp $gatewayIp -WanUnreachable $wanIcmpUnreachable
+$anyDnsOk = (@($dnsAudit.results | Where-Object { $_.status -in @('ok', 'partial') })).Count -gt 0
 
 if ($SkipLoadTest) {
+    Write-AuditProgress 'Phase 4-5/6: Skipping load test (-SkipLoadTest).'
     $loadTest = [ordered]@{
-        skipped  = $true
-        tool     = $null
-        download = $null
-        upload   = $null
+        skipped    = $true
+        tool       = $null
+        load_error = $null
+        download   = $null
+        upload     = $null
+    }
+} elseif ($wanIcmpUnreachable -and -not $anyDnsOk) {
+    $skipReason = "WAN unreachable during baseline (100% ICMP loss to $wanTarget and 0 DNS responses); load test skipped"
+    Write-AuditProgress "Phase 4-5/6: Skipping load test ($skipReason)."
+    $loadTest = [ordered]@{
+        skipped    = $true
+        tool       = $null
+        load_error = $skipReason
+        download   = $null
+        upload     = $null
     }
 } else {
     $loadTest = Invoke-LoadAndBufferbloatAudit `
@@ -1450,6 +1587,8 @@ if ($SkipLoadTest) {
         -BaselineGateway $gwBaseline `
         -BaselineWan $wanBaseline
 }
+
+Write-AuditProgress 'Phase 6/6: Rendering report...'
 
 # Strip internal raw SSID/BSSID before output
 $wifiLinkClean = [ordered]@{
