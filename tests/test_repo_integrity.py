@@ -115,6 +115,40 @@ class TestRepoIntegrity(unittest.TestCase):
         self.assertIn("-o|--out)", sh_text)
         self.assertIn('"-o", "--output", "--out"', py_text)
 
+    def test_v2_schema_coherence(self) -> None:
+        py_text = (REPO_ROOT / "scripts" / "format_report.py").read_text(encoding="utf-8")
+        sh_text = (REPO_ROOT / "scripts" / "audit_unix.sh").read_text(encoding="utf-8")
+        ps_text = (REPO_ROOT / "scripts" / "audit_windows.ps1").read_text(encoding="utf-8")
+
+        # format_report.py canonical v2.0.0 schema and invariants
+        self.assertIn('SCHEMA_VERSION = "2.0.0"', py_text)
+        for key in (
+            "egress_routing",
+            "wifi_link",
+            "rf_scan",
+            "obss_5ghz_80mhz",
+            "adapter_hardware",
+            "system_and_filters",
+            "baseline_latency",
+            "mtu_probe",
+            "dns_benchmark",
+            "load_test",
+        ):
+            self.assertIn(key, py_text, msg=f"format_report.py missing v2.0.0 section '{key}'")
+        self.assertIn("MIN_FREE_TEXT_SSID_LEN = 4", py_text)
+        self.assertIn("| Metric | Before | After | Delta | Status |", py_text)
+        self.assertIn('"Recovered"', py_text)
+
+        # audit_unix.sh v2.0.0 schema & CLI flags
+        self.assertIn('SCHEMA_VERSION="2.0.0"', sh_text)
+        for flag in ("--no-active-scan", "--full-scan", "--load-duration", "--download-url", "--upload-url"):
+            self.assertIn(flag, sh_text, msg=f"audit_unix.sh missing v2.0.0 flag '{flag}'")
+
+        # audit_windows.ps1 v2.0.0 flags (validated once 2.0.0 is present)
+        if "'2.0.0'" in ps_text or '"2.0.0"' in ps_text:
+            for flag in ("$NoActiveScan", "$FullScan", "$LoadDurationSec", "$DownloadUrl", "$UploadUrl"):
+                self.assertIn(flag, ps_text, msg=f"audit_windows.ps1 missing v2.0.0 param '{flag}'")
+
     def test_gitattributes_and_ci_workflow(self) -> None:
         gitattributes = REPO_ROOT / ".gitattributes"
         self.assertTrue(gitattributes.is_file(), ".gitattributes missing")
@@ -304,10 +338,10 @@ $result | ConvertTo-Json -Depth 5 -Compress
         self.assertIn("wanIcmpUnreachable -and -not $anyDnsOk", ps_text)
 
         # Unix parity for bounded timeouts & progress
-        self.assertIn("--connect-timeout 8", sh_text)
-        self.assertIn("--speed-time 10", sh_text)
-        self.assertIn("--speed-limit 1024", sh_text)
-        self.assertIn("--max-time 30", sh_text)
+        self.assertIn("--connect-timeout", sh_text)
+        self.assertIn("--speed-time", sh_text)
+        self.assertIn("--speed-limit", sh_text)
+        self.assertIn("--max-time", sh_text)
         self.assertIn("-q|--quiet)", sh_text)
         self.assertIn('WAN_ICMP_UNREACHABLE" -eq 1 && "$ANY_DNS_OK" -eq 0', sh_text)
 

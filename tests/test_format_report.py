@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -23,156 +23,370 @@ import format_report  # noqa: E402
 
 def _sample_report(
     *,
+    matches_wifi_adapter: bool = True,
+    egress_iface: str = "Wi-Fi",
+    egress_type: str = "wifi",
+    egress_warning: Optional[str] = None,
     band: str = "5 GHz",
-    channel: int = 52,
-    is_dfs: bool = True,
-    signal: int = 55,
-    rx_mbps: float = 300.0,
-    tx_mbps: float = 240.0,
-    usb2_bottleneck: bool = True,
-    selective_suspend: str = "Enabled",
-    vpn_detected: bool = True,
-    gw_avg: float = 12.5,
-    gw_p95: float = 28.0,
-    gw_loss: float = 2.0,
-    wan_avg: float = 25.0,
-    wan_p95: float = 42.0,
-    dns_avg: float = 38.0,
+    channel: int = 48,
+    channel_width_mhz: int = 80,
+    is_dfs: bool = False,
+    radio_type: str = "802.11ax",
+    authentication: str = "WPA2-Personal",
+    cipher: str = "CCMP",
+    cipher_warning: Optional[str] = None,
+    signal: int = 85,
+    rssi_dbm: int = -66,
+    rx_mbps: float = 1201.0,
+    tx_mbps: float = 1201.0,
+    low_scan_warning: Optional[str] = None,
+    obss_warning: Optional[str] = None,
+    bus_type: str = "PCIe",
+    driver_version: str = "6001.15.161.0",
+    usb_applicable: bool = False,
+    usb_bus_speed: str = "N/A",
+    usb_bottleneck: bool = False,
+    selective_suspend: str = "Disabled",
+    vpn_detected: bool = False,
+    wlan_events_24h_8003: int = 0,
+    rssi_255_crash: bool = False,
+    handshake_0x48005: bool = False,
+    gw_avg: float = 1.8,
+    gw_p95: float = 3.0,
+    gw_jitter: float = 0.5,
+    gw_loss: Optional[float] = 0.0,
+    gw_sent: int = 20,
+    wan_avg: float = 12.5,
+    wan_p95: float = 15.0,
+    wan_jitter: float = 1.1,
+    wan_loss: Optional[float] = 0.0,
+    dns_avg: float = 12.0,
+    mtu_issue: bool = False,
     skip_load: bool = False,
-    dl_mbps: float = 180.0,
-    dl_gw_bloat: float = 45.0,
-    dl_wan_bloat: float = 60.0,
-    ul_mbps: float = 90.0,
-    ul_gw_bloat: float = 15.0,
-    ul_wan_bloat: float = 75.0,
-    timestamp: str = "2026-01-01T10:00:00Z",
+    dl_mbps: Optional[float] = 97.56,
+    dl_error: Optional[str] = None,
+    dl_gw_avg: float = 10.2,
+    dl_gw_p95: float = 22.0,
+    dl_gw_loss: Optional[float] = 0.0,
+    dl_wan_avg: float = 24.0,
+    dl_wan_p95: float = 40.0,
+    dl_wan_loss: Optional[float] = 0.0,
+    dl_gw_bloat_avg: float = 8.4,
+    dl_gw_bloat_p95: float = 19.0,
+    dl_wan_bloat_avg: float = 11.5,
+    dl_wan_bloat_p95: float = 25.0,
+    ul_mbps: Optional[float] = 51.78,
+    ul_error: Optional[str] = None,
+    ul_gw_avg: float = 8.0,
+    ul_gw_p95: float = 18.0,
+    ul_gw_loss: Optional[float] = 0.0,
+    ul_wan_avg: float = 20.0,
+    ul_wan_p95: float = 32.0,
+    ul_wan_loss: Optional[float] = 0.0,
+    ul_gw_bloat_avg: float = 6.2,
+    ul_gw_bloat_p95: float = 15.0,
+    ul_wan_bloat_avg: float = 7.5,
+    ul_wan_bloat_p95: float = 17.0,
+    generated_at_utc: str = "2026-11-29T20:00:00Z",
 ) -> Dict[str, Any]:
     load_test: Dict[str, Any]
     if skip_load:
         load_test = {
             "skipped": True,
-            "tool": None,
+            "target_duration_sec": 8,
             "download": None,
             "upload": None,
         }
     else:
         load_test = {
             "skipped": False,
-            "tool": "curl",
+            "target_duration_sec": 8,
             "download": {
+                "tool": "curl.exe",
+                "bytes": 100000000,
+                "duration_sec": 8.2,
                 "throughput_mbps": dl_mbps,
-                "gateway_bloat_ms": dl_gw_bloat,
-                "wan_bloat_ms": dl_wan_bloat,
-                "gateway_latency": {"avg_ms": gw_avg + dl_gw_bloat, "loss_pct": 0.0},
-                "wan_latency": {"avg_ms": wan_avg + dl_wan_bloat, "loss_pct": 0.0},
+                "error": dl_error,
+                "gateway_ping": {
+                    "sent": 35,
+                    "received": 35,
+                    "loss_pct": dl_gw_loss,
+                    "min_ms": 1.5,
+                    "avg_ms": dl_gw_avg,
+                    "p95_ms": dl_gw_p95,
+                    "max_ms": 30.0,
+                    "jitter_ms": 4.2,
+                },
+                "wan_ping": {
+                    "sent": 35,
+                    "received": 35,
+                    "loss_pct": dl_wan_loss,
+                    "min_ms": 12.0,
+                    "avg_ms": dl_wan_avg,
+                    "p95_ms": dl_wan_p95,
+                    "max_ms": 55.0,
+                    "jitter_ms": 5.8,
+                },
+                "gateway_bloat_avg_ms": dl_gw_bloat_avg,
+                "gateway_bloat_p95_ms": dl_gw_bloat_p95,
+                "wan_bloat_avg_ms": dl_wan_bloat_avg,
+                "wan_bloat_p95_ms": dl_wan_bloat_p95,
             },
             "upload": {
+                "tool": "curl.exe",
+                "skipped_due_to_download_failure": False,
+                "bytes": 52428800,
+                "duration_sec": 8.1,
                 "throughput_mbps": ul_mbps,
-                "gateway_bloat_ms": ul_gw_bloat,
-                "wan_bloat_ms": ul_wan_bloat,
-                "gateway_latency": {"avg_ms": gw_avg + ul_gw_bloat, "loss_pct": 0.0},
-                "wan_latency": {"avg_ms": wan_avg + ul_wan_bloat, "loss_pct": 0.0},
+                "error": ul_error,
+                "gateway_ping": {
+                    "sent": 35,
+                    "received": 35,
+                    "loss_pct": ul_gw_loss,
+                    "min_ms": 1.5,
+                    "avg_ms": ul_gw_avg,
+                    "p95_ms": ul_gw_p95,
+                    "max_ms": 25.0,
+                    "jitter_ms": 3.1,
+                },
+                "wan_ping": {
+                    "sent": 35,
+                    "received": 35,
+                    "loss_pct": ul_wan_loss,
+                    "min_ms": 12.0,
+                    "avg_ms": ul_wan_avg,
+                    "p95_ms": ul_wan_p95,
+                    "max_ms": 44.0,
+                    "jitter_ms": 4.0,
+                },
+                "gateway_bloat_avg_ms": ul_gw_bloat_avg,
+                "gateway_bloat_p95_ms": ul_gw_bloat_p95,
+                "wan_bloat_avg_ms": ul_wan_bloat_avg,
+                "wan_bloat_p95_ms": ul_wan_bloat_p95,
             },
         }
 
     return {
-        "schema_version": "1.0.0",
-        "timestamp_utc": timestamp,
-        "platform": "windows",
+        "schema_version": "2.0.0",
+        "generated_at_utc": generated_at_utc,
         "anonymized": False,
+        "platform": {
+            "os": "Windows",
+            "os_version": "10.0.26100",
+            "hostname": "WORKSTATION-PRIVATE",
+            "script_version": "2.0.0",
+        },
+        "egress_routing": {
+            "active_interface": egress_iface,
+            "interface_type": egress_type,
+            "local_ip": "192.168.1.42",
+            "gateway_ip": "192.168.1.1",
+            "link_speed_mbps": 1201,
+            "matches_wifi_adapter": matches_wifi_adapter,
+            "warning": egress_warning,
+        },
         "wifi_link": {
             "interface_name": "Wi-Fi",
-            "description": "Example USB Wi-Fi 6 Adapter",
+            "description": "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC",
             "state": "connected",
             "ssid": "MyHomeSSID_5G",
             "bssid": "AA:BB:CC:11:22:33",
             "band": band,
             "channel": channel,
+            "channel_width_mhz": channel_width_mhz,
             "is_dfs": is_dfs,
-            "radio_type": "802.11ax",
+            "radio_type": radio_type,
+            "authentication": authentication,
+            "cipher": cipher,
+            "cipher_warning": cipher_warning,
             "signal_percent": signal,
+            "rssi_dbm": rssi_dbm,
             "receive_rate_mbps": rx_mbps,
             "transmit_rate_mbps": tx_mbps,
             "interface_errors": {
-                "packets_received_errors": 1,
-                "packets_outbound_errors": 0,
-                "packets_received_discarded": 2,
-                "packets_outbound_discarded": 0,
+                "rx_errors": 0,
+                "tx_errors": 0,
+                "rx_discards": 1,
+                "tx_discards": 0,
+            },
+            "background_traffic_delta": {
+                "sample_sec": 3,
+                "rx_kbps": 12.4,
+                "tx_kbps": 3.1,
             },
         },
         "rf_scan": {
-            "total_bssids": 4,
-            "band_2_4ghz": {"ch1": 1, "ch6": 1, "ch11": 0, "other": 0, "total": 2},
-            "band_5ghz": {"non_dfs_36_48": 1, "dfs_52_144": 1, "upper_149_plus": 0, "total": 2},
+            "active_scan_triggered": True,
+            "total_bssids": 12,
+            "competitor_bssids": 11,
+            "networks_truncated": False,
+            "low_scan_warning": low_scan_warning,
+            "band_2_4ghz": {"ch1": 2, "ch6": 3, "ch11": 2, "other": 0, "total": 7},
+            "band_5ghz": {"non_dfs_36_48": 3, "dfs_52_144": 1, "upper_149_plus": 0, "total": 4},
+            "band_6ghz": {"total": 1},
+            "obss_5ghz_80mhz": {
+                "own_block": "36-48",
+                "blocks": {
+                    "36-48": {"bssid_count": 3, "max_signal_percent": 95, "max_channel_utilization_pct": 57},
+                    "52-64": {"bssid_count": 1, "max_signal_percent": 40, "max_channel_utilization_pct": None},
+                    "100-112": {"bssid_count": 0, "max_signal_percent": None, "max_channel_utilization_pct": None},
+                    "116-128": {"bssid_count": 0, "max_signal_percent": None, "max_channel_utilization_pct": None},
+                    "132-144": {"bssid_count": 0, "max_signal_percent": None, "max_channel_utilization_pct": None},
+                    "149-165": {"bssid_count": 0, "max_signal_percent": None, "max_channel_utilization_pct": None},
+                },
+                "stronger_or_equal_competitors_in_own_block": [],
+                "recommended_cleanest_block": "100-112",
+                "obss_warning": obss_warning,
+            },
             "networks": [
-                {"ssid": "MyHomeSSID_5G", "bssid": "aa-bb-cc-11-22-33", "is_own": True},
-                {"ssid": "NeighborAlpha", "bssid": "11:22:33:44:55:66", "is_own": False},
-                {"ssid": "NeighborBeta", "bssid": "22:33:44:55:66:77", "is_own": False},
-                {"ssid": "<hidden>", "bssid": "33:44:55:66:77:88", "is_own": False},
-            ],
-        },
-        "usb_audit": {
-            "applicable": True,
-            "root_hub_type": "USB 3.0 Root Hub",
-            "bcd_usb": "0x0210",
-            "negotiated_speed_label": "High-Speed (480 Mbps)",
-            "usb2_bottleneck_on_usb3_hub": usb2_bottleneck,
-            "selective_suspend_ac": selective_suspend,
-            "selective_suspend_dc": "Enabled",
-            "wlan_events_recent": [
                 {
-                    "id": 8003,
-                    "message": "Disconnected from aa:bb:cc:11:22:33 via ISP 203.0.113.45",
+                    "ssid": "MyHomeSSID_5G",
+                    "bssid": "aa-bb-cc-11-22-33",
+                    "band": "5 GHz",
+                    "channel": 48,
+                    "signal_percent": 85,
+                    "rssi_dbm": -66,
+                    "radio_type": "802.11ax",
+                    "authentication": "WPA2-Personal",
+                    "cipher": "CCMP",
+                    "channel_utilization_pct": 22,
+                    "is_own": True,
                 },
                 {
-                    "id": 11004,
-                    "message": "SSID de red: PastPrivateNet_5G\nNetwork SSID: OtherPrivateNet",
+                    "ssid": "NeighborAlpha",
+                    "bssid": "11:22:33:44:55:66",
+                    "band": "5 GHz",
+                    "channel": 36,
+                    "signal_percent": 95,
+                    "rssi_dbm": -52,
+                    "radio_type": "802.11ax",
+                    "authentication": "WPA2-Personal",
+                    "cipher": "CCMP",
+                    "channel_utilization_pct": 57,
+                    "is_own": False,
+                },
+                {
+                    "ssid": "<hidden>",
+                    "bssid": "33:44:55:66:77:88",
+                    "band": "2.4 GHz",
+                    "channel": 6,
+                    "signal_percent": 60,
+                    "rssi_dbm": -75,
+                    "radio_type": "802.11n",
+                    "authentication": "WPA2-Personal",
+                    "cipher": "CCMP",
+                    "channel_utilization_pct": None,
+                    "is_own": False,
                 },
             ],
-            "note": "Adapter MAC AA-BB-CC-11-22-33 on gateway 192.168.1.1 and WAN 198.51.100.9",
         },
-        "vpn_and_tunnel": {"detected": vpn_detected},
+        "adapter_hardware": {
+            "bus_type": bus_type,
+            "driver_version": driver_version,
+            "driver_date": "2024-07-15",
+            "driver_provider": "Realtek Semiconductor Corp.",
+            "driver_installed_at": "2026-02-23",
+            "hardware_id": "PCI\\VEN_10EC&DEV_B852",
+            "power_management": {
+                "wireless_power_saving_ac": "Maximum Performance",
+                "wireless_power_saving_dc": "Unknown",
+                "pcie_aspm_ac": "Off",
+                "usb_selective_suspend_ac": selective_suspend,
+                "usb_selective_suspend_dc": "Unknown",
+                "pnp_capabilities": 24,
+                "fast_startup_enabled": False,
+                "registry_power_keys": {"LpsEn": "0", "IpsEn": "0", "LpsWowEn": "0", "L1Support": None},
+            },
+            "advanced_properties": {},
+            "offloads": {"rsc_ipv4": False, "rsc_ipv6": False, "lso_v2_ipv4": True},
+            "combo_bluetooth": {
+                "present": True,
+                "name": "Realtek Bluetooth Adapter",
+                "driver_version": "1.10.1060.3001",
+                "driver_date": "2024-06-10",
+            },
+            "usb_details": {
+                "applicable": usb_applicable,
+                "bus_speed": usb_bus_speed,
+                "is_usb3_capable_hub": True if usb_applicable else None,
+                "bottleneck_detected": usb_bottleneck,
+            },
+        },
+        "system_and_filters": {
+            "ndis_third_party_filters": [],
+            "vpn_and_tunnel": {
+                "active_vpn_detected": vpn_detected,
+                "active_interfaces": ["WireGuard"] if vpn_detected else [],
+                "running_vpn_or_qos_services": ["WireGuardTunnel"] if vpn_detected else [],
+            },
+            "wlan_events": {
+                "window_recent_hours": 24,
+                "window_baseline_days": 14,
+                "counts_24h": {
+                    "8002": 0,
+                    "8003": wlan_events_24h_8003,
+                    "11004": 0,
+                    "11006": 0,
+                    "system_driver_resets": 0,
+                },
+                "counts_14d_baseline": {
+                    "8002": 1,
+                    "8003": 2,
+                    "11004": 0,
+                    "11006": 0,
+                    "system_driver_resets": 0,
+                },
+                "rssi_255_crash_detected": rssi_255_crash,
+                "handshake_timeout_0x48005_detected": handshake_0x48005,
+                "recent_samples": [
+                    {
+                        "time_created": "2026-11-29T18:00:00Z",
+                        "log": "WLAN-AutoConfig",
+                        "id": 8003,
+                        "reason_code": "0x0",
+                        "rssi": None,
+                        "message": "Disconnected from aa:bb:cc:11:22:33 via ISP 203.0.113.45\nNetwork SSID: PastPrivateNet_5G",
+                    }
+                ],
+            },
+        },
         "baseline_latency": {
-            "gateway_ip": "192.168.1.1",
+            "ping_count": 20,
             "gateway": {
-                "sent": 20,
-                "received": 19,
+                "target": "192.168.1.1",
+                "sent": gw_sent,
+                "received": gw_sent if gw_loss == 0.0 else max(0, gw_sent - 1),
                 "loss_pct": gw_loss,
-                "min_ms": 2.0,
+                "min_ms": 1.0,
                 "avg_ms": gw_avg,
                 "p95_ms": gw_p95,
-                "max_ms": 35.0,
+                "max_ms": 4.0,
+                "jitter_ms": gw_jitter,
+                "tcp_fallback_ms": None,
             },
-            "wan_target": "1.1.1.1",
             "wan": {
+                "target": "1.1.1.1",
                 "sent": 20,
                 "received": 20,
-                "loss_pct": 0.0,
-                "min_ms": 18.0,
+                "loss_pct": wan_loss,
+                "min_ms": 11.0,
                 "avg_ms": wan_avg,
                 "p95_ms": wan_p95,
-                "max_ms": 50.0,
+                "max_ms": 18.0,
+                "jitter_ms": wan_jitter,
             },
         },
-        "dns_latency": {
-            "configured_servers": ["192.168.1.1", "203.0.113.53", "1.1.1.1"],
-            "results": [
-                {
-                    "label": "Current DNS",
-                    "server": "203.0.113.53",
-                    "min_ms": 30.0,
-                    "avg_ms": dns_avg,
-                    "max_ms": 48.0,
-                    "status": "ok",
-                },
-                {
-                    "label": "Cloudflare",
-                    "server": "1.1.1.1",
-                    "min_ms": 12.0,
-                    "avg_ms": 14.0,
-                    "max_ms": 18.0,
-                    "status": "ok",
-                },
+        "mtu_probe": {
+            "target": "192.168.1.1",
+            "payload_1400_loss_pct": 0.0,
+            "payload_1472_df_loss_pct": 25.0 if mtu_issue else 0.0,
+            "fragmentation_or_phy_issue": mtu_issue,
+        },
+        "dns_benchmark": {
+            "uncached_random_subdomain": True,
+            "resolvers": [
+                {"name": "System/Gateway", "ip": "203.0.113.53", "avg_ms": dns_avg, "min_ms": 10.0, "max_ms": 15.0, "failures": 0},
+                {"name": "Cloudflare", "ip": "1.1.1.1", "avg_ms": 11.0, "min_ms": 9.0, "max_ms": 14.0, "failures": 0},
             ],
         },
         "load_test": load_test,
@@ -229,7 +443,7 @@ class TestAnonymizeText(unittest.TestCase):
 
 
 class TestAnonymizeReport(unittest.TestCase):
-    def test_anonymize_report_deep_copies_and_masks_all_sensitive_fields(self) -> None:
+    def test_anonymize_report_v2_deep_copies_and_masks_sensitive_fields(self) -> None:
         original = _sample_report()
         snapshot = copy.deepcopy(original)
 
@@ -239,76 +453,170 @@ class TestAnonymizeReport(unittest.TestCase):
         self.assertEqual(original, snapshot)
         self.assertTrue(masked["anonymized"])
 
+        # Hostname redacted
+        self.assertEqual(masked["platform"]["hostname"], "[REDACTED_HOST]")
+
         # Own Wi-Fi link
         self.assertEqual(masked["wifi_link"]["ssid"], "Own_WiFi")
         self.assertEqual(masked["wifi_link"]["bssid"], "xx:xx:xx:xx:xx:01")
+        self.assertEqual(masked["wifi_link"]["description"], "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC")
 
-        # RF scan networks: own SSID & BSSID consistent, neighbors numbered, <hidden> kept
+        # RF scan networks
         nets = masked["rf_scan"]["networks"]
         self.assertEqual(nets[0]["ssid"], "Own_WiFi")
         self.assertEqual(nets[0]["bssid"], "xx:xx:xx:xx:xx:01")
         self.assertEqual(nets[1]["ssid"], "Neighbor_01")
         self.assertEqual(nets[1]["bssid"], "xx:xx:xx:xx:xx:02")
-        self.assertEqual(nets[2]["ssid"], "Neighbor_02")
-        self.assertEqual(nets[2]["bssid"], "xx:xx:xx:xx:xx:03")
-        self.assertEqual(nets[3]["ssid"], "<hidden>")
-        self.assertEqual(nets[3]["bssid"], "xx:xx:xx:xx:xx:04")
+        self.assertEqual(nets[2]["ssid"], "<hidden>")
 
-        # USB notes and WLAN events
-        self.assertIn("xx:xx:xx:xx:xx:01", masked["usb_audit"]["note"])
-        self.assertIn("192.168.1.1", masked["usb_audit"]["note"])
-        self.assertNotIn("198.51.100.9", masked["usb_audit"]["note"])
-        self.assertIn("[PUBLIC_IP_01]", masked["usb_audit"]["note"])
-
-        ev_msg = masked["usb_audit"]["wlan_events_recent"][0]["message"]
+        # WLAN events recent_samples
+        ev_msg = masked["system_and_filters"]["wlan_events"]["recent_samples"][0]["message"]
         self.assertIn("xx:xx:xx:xx:xx:01", ev_msg)
         self.assertNotIn("203.0.113.45", ev_msg)
-        self.assertIn("[PUBLIC_IP_02]", ev_msg)
+        self.assertIn("[PUBLIC_IP_01]", ev_msg)
+        self.assertNotIn("PastPrivateNet_5G", ev_msg)
+        self.assertIn("Network SSID: [REDACTED_SSID]", ev_msg)
 
-        ev_msg_2 = masked["usb_audit"]["wlan_events_recent"][1]["message"]
-        self.assertNotIn("PastPrivateNet_5G", ev_msg_2)
-        self.assertNotIn("OtherPrivateNet", ev_msg_2)
-        self.assertIn("SSID de red: [REDACTED_SSID]", ev_msg_2)
-        self.assertIn("Network SSID: [REDACTED_SSID]", ev_msg_2)
-
-        # Baseline & DNS
-        self.assertEqual(masked["baseline_latency"]["gateway_ip"], "192.168.1.1")
-        self.assertEqual(masked["baseline_latency"]["wan_target"], "1.1.1.1")
-        self.assertEqual(
-            masked["dns_latency"]["configured_servers"],
-            ["192.168.1.1", "[PUBLIC_IP_03]", "1.1.1.1"],
-        )
-        self.assertEqual(masked["dns_latency"]["results"][0]["server"], "[PUBLIC_IP_03]")
-        self.assertEqual(masked["dns_latency"]["results"][1]["server"], "1.1.1.1")
+        # DNS benchmark public IP masked, Cloudflare preserved
+        self.assertEqual(masked["dns_benchmark"]["resolvers"][0]["ip"], "[PUBLIC_IP_02]")
+        self.assertEqual(masked["dns_benchmark"]["resolvers"][1]["ip"], "1.1.1.1")
 
         # Idempotency
         masked_twice = format_report.anonymize_report(masked)
         self.assertEqual(masked_twice, masked)
 
+    def test_short_ssid_one_char_never_corrupts_realtek_in_free_text(self) -> None:
+        """Invariant #3: 1-char SSID 'k' must NEVER turn 'Realtek' into 'RealteNeighbor_XX'."""
+        rep = _sample_report()
+        rep["wifi_link"]["ssid"] = "k"
+        rep["wifi_link"]["description"] = "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC"
+        rep["rf_scan"]["networks"].append(
+            {
+                "ssid": "k",
+                "bssid": "44:55:66:77:88:99",
+                "band": "2.4 GHz",
+                "channel": 1,
+                "signal_percent": 40,
+                "rssi_dbm": -80,
+                "radio_type": "802.11n",
+                "authentication": "WPA2-Personal",
+                "cipher": "CCMP",
+                "channel_utilization_pct": None,
+                "is_own": False,
+            }
+        )
+        rep["rf_scan"]["networks"].append(
+            {
+                "ssid": "e",
+                "bssid": "55:66:77:88:99:aa",
+                "band": "2.4 GHz",
+                "channel": 11,
+                "signal_percent": 35,
+                "rssi_dbm": -82,
+                "radio_type": "802.11n",
+                "authentication": "WPA2-Personal",
+                "cipher": "CCMP",
+                "channel_utilization_pct": None,
+                "is_own": False,
+            }
+        )
+        rep["system_and_filters"]["wlan_events"]["recent_samples"][0]["message"] = (
+            "Realtek 8852BE link reset on network\nSSID: k"
+        )
+
+        masked = format_report.anonymize_report(rep)
+
+        # Structured SSID fields are masked
+        self.assertEqual(masked["wifi_link"]["ssid"], "Own_WiFi")
+        # Free-text 'Realtek' is completely intact!
+        self.assertEqual(masked["wifi_link"]["description"], "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC")
+        ev_msg = masked["system_and_filters"]["wlan_events"]["recent_samples"][0]["message"]
+        self.assertIn("Realtek 8852BE", ev_msg)
+        self.assertNotIn("RealteNeighbor", ev_msg)
+        self.assertNotIn("RealteOwn_WiFi", ev_msg)
+        # Explicit SSID: field is still redacted
+        self.assertIn("SSID: [REDACTED_SSID]", ev_msg)
+
+
+class TestPingAndDeltaInvariants(unittest.TestCase):
+    def test_sent_zero_forces_loss_pct_none(self) -> None:
+        """Invariant #1: sent == 0 -> loss_pct is None (never 100%)."""
+        self.assertIsNone(format_report.compute_loss_pct(0, 0))
+        self.assertEqual(format_report.compute_loss_pct(20, 19), 5.0)
+
+        norm = format_report.normalize_ping_stats({"sent": 0, "received": 0, "loss_pct": 100.0})
+        self.assertIsNone(norm["loss_pct"])
+
+        rep = _sample_report(gw_sent=0, gw_loss=100.0)
+        md = format_report.render_markdown(rep)
+        self.assertNotIn("Idle Packet Loss to Gateway (100", md)
+        self.assertIn("| Gateway (`192.168.1.1`) | 0/0 | N/A |", md)
+
+    def test_negative_delta_never_contains_plus_minus(self) -> None:
+        """Invariant #2: never produce '+-X.XX ms'."""
+        self.assertEqual(format_report._fmt_delta(-73.55, " ms"), "-73.55 ms")
+        self.assertEqual(format_report._fmt_delta(12.5, " ms"), "+12.50 ms")
+        self.assertEqual(format_report._fmt_delta(-0.0, " ms"), "0.00 ms")
+
+        rep = _sample_report(
+            dl_gw_bloat_avg=-4.25,
+            dl_gw_bloat_p95=-12.5,
+            ul_wan_bloat_avg=-73.55,
+            ul_wan_bloat_p95=-10.0,
+        )
+        md = format_report.render_markdown(rep)
+        self.assertNotIn("+-", md)
+        self.assertIn("-73.55 ms", md)
+        self.assertIn("-4.25 ms", md)
+
 
 class TestRenderMarkdown(unittest.TestCase):
-    def test_render_full_report_with_findings(self) -> None:
-        report = format_report.anonymize_report(_sample_report(band="2.4 GHz"))
-        md = format_report.render_markdown(report)
+    def test_render_v2_alerts_egress_tkip_obss_low_scan_and_upload_error(self) -> None:
+        rep = _sample_report(
+            matches_wifi_adapter=False,
+            egress_iface="Ethernet",
+            egress_type="ethernet",
+            egress_warning="Default route is via Ethernet, not Wi-Fi.",
+            cipher="TKIP",
+            cipher_warning="Legacy TKIP cipher limits throughput to 54 Mbps.",
+            low_scan_warning="Only 1 BSSID visible; Windows Location Services may be disabled.",
+            obss_warning="Stronger neighbor on block 36-48; switch AP to 100-112.",
+            rssi_255_crash=True,
+            handshake_0x48005=True,
+            wlan_events_24h_8003=3,
+            mtu_issue=True,
+            ul_mbps=None,
+            ul_error="curl: (28) Operation timed out after 30001 ms",
+        )
+        md = format_report.render_markdown(format_report.anonymize_report(rep))
 
-        self.assertIn("# Wi-Fi & Network Audit Report (windows)", md)
-        self.assertIn("## Key Findings", md)
-        self.assertIn("DFS Channel Active (Ch 52)", md)
-        self.assertIn("Connected on 2.4 GHz", md)
-        self.assertIn("Weak Wi-Fi Signal (55%)", md)
-        self.assertIn("USB 2.0 Bottleneck on USB 3.0 Root Hub", md)
-        self.assertIn("USB Selective Suspend Enabled (AC)", md)
-        self.assertIn("Recent WLAN AutoConfig Events (8003/11004)", md)
-        self.assertIn("Active VPN/Tunnel Detected", md)
-        self.assertIn("Idle Packet Loss to Gateway (2.0%)", md)
-        self.assertIn("First-Hop (Download) Bufferbloat (+45.0 ms to gateway)", md)
-        self.assertIn("WAN (Upload) Bufferbloat (+75.0 ms to WAN)", md)
-        self.assertIn("## 1. Active Wi-Fi Link", md)
-        self.assertIn("## 2. RF Spectrum & Neighbor Congestion", md)
-        self.assertIn("## 3. USB Adapter, Power & WLAN Events", md)
-        self.assertIn("## 4. VPN / Tunnels & Idle Baseline Latency (Sequential)", md)
-        self.assertIn("## 5. Uncached DNS Latency", md)
-        self.assertIn("## 6. Load Test & Bufferbloat (Sequential DL -> 2s Drain -> UL)", md)
+        # Header & v2 sections
+        self.assertIn("# Wi-Fi & Network Audit Report (Windows 10.0.26100)", md)
+        self.assertIn("## 1. Egress Routing", md)
+        self.assertIn("## 2. Active Wi-Fi Link", md)
+        self.assertIn("## 3. RF Spectrum & Neighbor Congestion", md)
+        self.assertIn("### 5 GHz 80 MHz OBSS Analysis", md)
+        self.assertIn("## 4. Adapter Hardware, Power & Offloads", md)
+        self.assertIn("## 5. System Filters, VPN & WLAN Events", md)
+        self.assertIn("## 6. Idle Baseline Latency & MTU Probe", md)
+        self.assertIn("## 7. Uncached DNS Benchmark", md)
+        self.assertIn("## 8. Load Test & Bufferbloat", md)
+
+        # Prominent alerts
+        self.assertIn("Egress Routing Mismatch", md)
+        self.assertIn("> **WARNING:** Egress interface `Ethernet` (ethernet) does NOT match the Wi-Fi adapter.", md)
+        self.assertIn("TKIP", md)
+        self.assertIn("Legacy TKIP cipher limits throughput", md)
+        self.assertIn("Only 1 BSSID visible", md)
+        self.assertIn("Stronger neighbor on block 36-48", md)
+        self.assertIn("100-112", md)
+        self.assertIn("RSSI=255 Crash Signature Detected:** True", md)
+        self.assertIn("Handshake Timeout (0x48005) Detected:** True", md)
+        self.assertIn("6 GHz competing APs:** Total=1", md)
+        self.assertIn("-66 dBm", md)
+        self.assertIn("RX 12.4 kbps / TX 3.1 kbps", md)
+        self.assertIn("Error: curl: (28) Operation timed out after 30001 ms", md)
+        self.assertNotIn("+-", md)
 
     def test_render_skipped_load_and_minimal_report(self) -> None:
         skipped = format_report.anonymize_report(_sample_report(skip_load=True))
@@ -321,72 +629,106 @@ class TestRenderMarkdown(unittest.TestCase):
 
 
 class TestCompareReports(unittest.TestCase):
-    def test_compare_reports_deltas_and_directions(self) -> None:
+    def test_compare_v2_status_recovered_packet_loss_and_metadata(self) -> None:
         before = format_report.anonymize_report(
             _sample_report(
                 channel=52,
                 is_dfs=True,
+                radio_type="802.11ac",
+                cipher="TKIP",
+                driver_version="6001.15.120.0",
                 signal=55,
+                rssi_dbm=-78,
                 rx_mbps=300.0,
                 tx_mbps=240.0,
-                usb2_bottleneck=True,
+                bus_type="USB",
+                usb_applicable=True,
+                usb_bus_speed="High-Speed (480 Mbps)",
+                usb_bottleneck=True,
+                wlan_events_24h_8003=4,
                 gw_avg=12.5,
                 gw_p95=28.0,
+                gw_jitter=3.5,
                 gw_loss=2.0,
                 wan_avg=25.0,
                 wan_p95=42.0,
+                wan_jitter=4.0,
                 dns_avg=38.0,
                 dl_mbps=180.0,
-                dl_gw_bloat=45.0,
-                dl_wan_bloat=60.0,
-                ul_mbps=90.0,
-                ul_gw_bloat=15.0,
-                ul_wan_bloat=75.0,
-                timestamp="2026-01-01T10:00:00Z",
+                dl_gw_p95=65.0,
+                dl_gw_loss=5.0,
+                dl_wan_p95=90.0,
+                dl_wan_loss=2.5,
+                dl_gw_bloat_avg=45.0,
+                dl_wan_bloat_avg=60.0,
+                ul_mbps=None,
+                ul_error="curl: (28) timeout",
+                ul_gw_loss=None,
+                generated_at_utc="2026-11-29T18:00:00Z",
             )
         )
         after = format_report.anonymize_report(
             _sample_report(
                 channel=36,
                 is_dfs=False,
+                radio_type="802.11ax",
+                cipher="CCMP",
+                driver_version="6001.15.161.0",
                 signal=82,
-                rx_mbps=866.0,
-                tx_mbps=866.0,
-                usb2_bottleneck=False,
+                rssi_dbm=-62,
+                rx_mbps=1201.0,
+                tx_mbps=1201.0,
+                bus_type="USB",
+                usb_applicable=True,
+                usb_bus_speed="SuperSpeed (5 Gbps)",
+                usb_bottleneck=False,
+                wlan_events_24h_8003=0,
                 gw_avg=3.0,
                 gw_p95=6.0,
+                gw_jitter=0.4,
                 gw_loss=0.0,
                 wan_avg=25.0,
                 wan_p95=30.0,
+                wan_jitter=1.0,
                 dns_avg=14.0,
                 dl_mbps=520.0,
-                dl_gw_bloat=8.0,
-                dl_wan_bloat=12.0,
+                dl_gw_p95=14.0,
+                dl_gw_loss=0.0,
+                dl_wan_p95=35.0,
+                dl_wan_loss=0.0,
+                dl_gw_bloat_avg=8.0,
+                dl_wan_bloat_avg=12.0,
                 ul_mbps=300.0,
-                ul_gw_bloat=5.0,
-                ul_wan_bloat=10.0,
-                timestamp="2026-01-01T11:00:00Z",
+                ul_gw_loss=0.0,
+                generated_at_utc="2026-11-29T19:00:00Z",
             )
         )
 
         md = format_report.compare_reports(before, after)
-        self.assertIn("# Wi-Fi & Network Audit Comparison (Before vs After)", md)
-        self.assertIn("| Wi-Fi Band / Channel | 5 GHz / Ch 52 | 5 GHz / Ch 36 | changed |", md)
-        self.assertIn("| DFS Channel | True | False | changed |", md)
-        self.assertIn("| Wi-Fi Signal | 55% | 82% | +27.00% (better) |", md)
-        self.assertIn("| Idle Gateway Avg Latency | 12.5 ms | 3.0 ms | -9.50 ms (better) |", md)
-        self.assertIn("| Idle WAN Avg Latency | 25.0 ms | 25.0 ms | 0 ms (unchanged) |", md)
-        self.assertIn("| Current DNS Avg Latency | 38.0 ms | 14.0 ms | -24.00 ms (better) |", md)
-        self.assertIn("| Download Throughput | 180.0 Mbps | 520.0 Mbps | +340.00 Mbps (better) |", md)
-        self.assertIn("| Download Gateway Bloat | 45.0 ms | 8.0 ms | -37.00 ms (better) |", md)
+        self.assertIn("| Metric | Before | After | Delta | Status |", md)
+        self.assertIn("| Radio Type | 802.11ac | 802.11ax | Changed | Changed |", md)
+        self.assertIn("| Cipher | TKIP | CCMP | Changed | Improved |", md)
+        self.assertIn("| DriverVersion | 6001.15.120.0 | 6001.15.161.0 | Changed | Changed |", md)
+        self.assertIn("| USB Bus Speed | High-Speed (480 Mbps) | SuperSpeed (5 Gbps) | Changed | Changed |", md)
+        self.assertIn("| WLAN Events (24h) | 4 | 0 | -4.00 | Improved |", md)
+        self.assertIn("| Idle Gateway Jitter | 3.5 ms | 0.4 ms | -3.10 ms | Improved |", md)
+        self.assertIn("| Idle WAN Avg Latency | 25.0 ms | 25.0 ms | 0 ms | Unchanged |", md)
+        self.assertIn("| Download Gateway Loaded RTT P95 | 65.0 ms | 14.0 ms | -51.00 ms | Improved |", md)
+        self.assertIn("| Download Gateway Packet Loss | 5.0% | 0.0% | -5.00% | Improved |", md)
+        self.assertIn("| Download WAN Packet Loss | 2.5% | 0.0% | -2.50% | Improved |", md)
+        # N/A -> value MUST be labeled Recovered
+        self.assertIn("| Upload Throughput | N/A | 300.0 Mbps | Recovered | Recovered |", md)
+        self.assertIn("| Upload Gateway Packet Loss | N/A | 0.0% | Recovered | Recovered |", md)
+        self.assertNotIn("+-", md)
 
-    def test_compare_reports_worse_and_missing_values(self) -> None:
+    def test_compare_reports_regressed_and_missing_values(self) -> None:
         before = {"wifi_link": {"signal_percent": 80}, "baseline_latency": {"gateway": {"avg_ms": 5.0}}}
         after = {"wifi_link": {"signal_percent": 60}, "baseline_latency": {"gateway": {"avg_ms": 15.0}}}
         md = format_report.compare_reports(before, after)
-        self.assertIn("-20.00% (worse)", md)
-        self.assertIn("+10.00 ms (worse)", md)
-        self.assertIn("| Download Throughput | N/A | N/A | N/A |", md)
+        self.assertIn("| Wi-Fi Signal | 80% | 60% | -20.00% | Regressed |", md)
+        self.assertIn("| Idle Gateway Avg Latency | 5.0 ms | 15.0 ms | +10.00 ms | Regressed |", md)
+        self.assertIn("| Download Throughput | N/A | N/A | N/A | N/A |", md)
+        self.assertNotIn("USB Bus Speed", md)
 
 
 class TestFormatReportCLI(unittest.TestCase):
@@ -443,7 +785,7 @@ class TestFormatReportCLI(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             cmp_text = cmp_out.read_text(encoding="utf-8")
-            self.assertIn("+30.00% (better)", cmp_text)
+            self.assertIn("| Wi-Fi Signal | 55% | 85% | +30.00% | Improved |", cmp_text)
 
     def test_cli_stdout_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
